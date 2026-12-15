@@ -19,16 +19,17 @@ const SIZES = { pen: [1.6, 2.6, 4, 6.5], hl: [14, 22, 32], eraser: [8, 18, 36] }
 const S = {
   role: null, name: LS.get('name', ''), room: '', peerName: '',
   doc: null, assets: {}, imgs: {},
-  tool: 'pen', prevTool: 'pen',
+  tool: 'pen', prevTool: 'eraser',
   pen: LS.get('pen', { size: 2.6, style: 'fountain' }),
-  penColor: LS.get('penColor', { t: '#1b2a33', s: '#1b2a33', corr: '#e5484d' }),
+  penColor: Object.assign({ t: '#1b2a33', s: '#1b2a33', corr: '#e5484d', q: '#7a5af0' }, LS.get('penColor', {})),
   hl: LS.get('hl', { color: '#ffe066', size: 22 }),
   eraser: LS.get('eraser', { mode: 'stroke', size: 18 }),
   opt: LS.get('opt', { stylusOnly: false, autoStylus: true, snap: true }),
   stylusSeen: false, penDownAt: 0, penUpAt: 0,
   undo: [], redo: [], clip: null,
   boards: [], active: null, split: false, showNb: null,
-  hideCorr: false, badge: {}, peerView: null,
+  hideCorr: false, badge: {}, peerView: null, lastView: null,
+  vFollow: true, vViews: {}, vSound: false, vkey: '', askOn: false,
   connected: false, fresh: false, mats: null,
   dev: LS.get('dev', '') || (() => { const d = C.uid(10); LS.set('dev', d); return d; })(),
   penHoverAt: 0,
@@ -40,12 +41,16 @@ function toast(msg, ms = 2600) {
   t.textContent = msg; t.classList.add('show');
   clearTimeout(toast.h); toast.h = setTimeout(() => t.classList.remove('show'), ms);
 }
-const canEdit = (nb) => S.role === 't' || nb === 's';
+// 역할: t 선생님(방장), s 학생, v 선생님 보조 화면(PC에서 보기만)
+const canEdit = (nb) => S.role === 't' || (S.role === 's' && (nb === 's' || S.askOn));
+// 페이지 추가·삭제·배경·교재는 자기 노트에만 (질문하기 중에도 선생님 노트의 쪽은 못 바꿔요)
+const canPage = (nb) => S.role === 't' || (S.role === 's' && nb === 's');
 const isHidden = (nb, s) => S.hideCorr && nb === 's' && s.by === 't';
 const canTouchStroke = (nb, s) => !isHidden(nb, s) && (S.role === 't' || s.by !== 't');
 function nbName(nb) {
   if (S.role === 't') return nb === 't' ? '내 노트' : '학생 노트';
-  return nb === 's' ? '내 노트' : '선생님 노트';
+  if (S.role === 'v') return nb === 't' ? '선생님 노트' : '학생 노트';
+  return nb === 's' ? '내 노트' : (S.askOn ? '선생님 노트 (질문 중)' : '선생님 노트');
 }
 function loadScript(src) {
   return new Promise((res, rej) => { const s = document.createElement('script'); s.src = src; s.onload = res; s.onerror = rej; document.head.appendChild(s); });
@@ -117,7 +122,7 @@ function addAsset(id, data, save = true) {
   S.assets[id] = data;
   if (!known || !S.imgs[id]) {
     const img = new Image();
-    img.onload = () => { S.imgs[id] = img; dirtyAll(); };
+    img.onload = () => { S.imgs[id] = img; dirtyAll(); if (id.startsWith(MAT)) for (const bd of S.boards) bd.scheduleHires(); };
     img.src = data;
   }
   if (save && !known) DB.put('assets', id, data);
@@ -170,7 +175,7 @@ function matDoc(file) {
   return p;
 }
 // PDF 한 쪽을 JPEG로 그림. 아이패드 사파리 메모리 한도 때문에 캔버스는 바로 비워요
-async function renderPdfPage(page, maxW = 1500) {
+async function renderPdfPage(page, maxW = 1800) {
   const v0 = page.getViewport({ scale: 1 });
   const scale = Math.min(2.5, maxW / v0.width);
   const vp = page.getViewport({ scale });
@@ -194,6 +199,29 @@ function renderMatPage(id) {
     const doc = await matDoc(file);
     const pg = await doc.getPage(page);
     return (await renderPdfPage(pg, 1400)).data;
+  });
+}
+// ---------- 확대하면 교재를 선명하게 ----------
+// 교재 쪽은 먼저 가벼운 그림으로 보여 주고, 확대가 멈추면 보이는 부분만 원본 PDF에서 그 배율로 다시 그려 덮어요.
+// 아이패드·안드로이드 메모리 한도 때문에 한 장 크기와 개수를 제한하고, 안 보이면 바로 비워요.
+const hires = new Map(); // 'nb:쪽id' → { cv, id, x0, y0, x1, y1, ppu }
+const HIRES_MAX = /iPad|iPhone|Android|Macintosh.*Mobile/i.test(navigator.userAgent) || (navigator.maxTouchPoints > 1 && /Macintosh/i.test(navigator.userAgent)) ? 4e6 : 8e6;
+function freeHires(k) { const e = hires.get(k); if (!e) return; hires.delete(k); e.cv.width = e.cv.height = 0; }
+function renderMatRegion(job) {
+  return queued(async () => {
+    const { file, page } = parseMatId(job.id);
+    const doc = await matDoc(file);
+    const pg = await doc.getPage(page);
+    const v0 = pg.getViewport({ scale: 1 });
+    const sc = job.s * C.PAGE_W / v0.width;
+    const vp = pg.getViewport({ scale: sc, offsetX: -job.x0 * job.s, offsetY: -job.y0 * job.s });
+    const cv = document.createElement('canvas');
+    cv.width = Math.max(1, Math.round((job.x1 - job.x0) * job.s)); cv.height = Math.max(1, Math.round((job.y1 - job.y0) * job.s));
+    const c = cv.getContext('2d');
+    if (!c) return null;
+    c.fillStyle = '#fff'; c.fillRect(0, 0, cv.width, cv.height);
+    await pg.render({ canvasContext: c, viewport: vp }).promise;
+    return cv;
   });
 }
 // 저장된 그림 → 교재에서 직접 그리기 → 상대에게 부탁하기 순서로 찾음
@@ -327,8 +355,12 @@ function drawLiveStroke(ctx, s, extra) {
 function drawPage(ctx, nb, pg, z, hideIds) {
   ctx.fillStyle = '#fff'; ctx.fillRect(0, 0, pg.w, pg.h);
   const img = pg.img && S.imgs[pg.img];
-  if (img) ctx.drawImage(img, 0, 0, pg.w, pg.h);
-  else if (pg.img) {
+  if (img) {
+    ctx.imageSmoothingQuality = 'high';
+    ctx.drawImage(img, 0, 0, pg.w, pg.h);
+    const hr = hires.get(nb + ':' + pg.id);
+    if (hr && hr.id === pg.img) ctx.drawImage(hr.cv, hr.x0, hr.y0, hr.x1 - hr.x0, hr.y1 - hr.y0);
+  } else if (pg.img) {
     needAsset(pg.img);
     ctx.fillStyle = '#8aa1ae'; ctx.font = '28px sans-serif';
     ctx.fillText(pg.img.startsWith(MAT) ? '교재 페이지 불러오는 중…' : '배경 불러오는 중…', 40, 80);
@@ -386,7 +418,7 @@ class Board {
   }
   setLabel() { $('.label', this.el).textContent = nbName(this.nb); $('.label', this.el).hidden = !S.split; }
   get pages() { return S.doc.nb[this.nb].pages; }
-  destroy() { this.ro.disconnect(); this.el.remove(); }
+  destroy() { this.ro.disconnect(); this.el.remove(); clearTimeout(this.hiresT); this.hiresGen = (this.hiresGen || 0) + 1; for (const k of [...hires.keys()]) if (k.startsWith(this.nb + ':')) freeHires(k); }
   layout() {
     let y = 0;
     this.lay = this.pages.map((p) => { const r = { p, y }; y += p.h + C.PAGE_GAP; return r; });
@@ -395,10 +427,50 @@ class Board {
   resize() {
     const r = this.el.getBoundingClientRect();
     this.W = r.width; this.H = r.height;
-    this.dpr = Math.min(window.devicePixelRatio || 1, 2);
+    // 고해상도 화면은 3배까지 (캔버스가 너무 커지면 메모리 한도 안으로 줄임)
+    let dpr = Math.min(window.devicePixelRatio || 1, 3);
+    const area = Math.max(1, this.W * this.H);
+    if (area * dpr * dpr > 9e6) dpr = Math.max(1, Math.sqrt(9e6 / area));
+    this.dpr = dpr;
     for (const c of [this.cv, this.base]) { c.width = Math.round(this.W * this.dpr); c.height = Math.round(this.H * this.dpr); }
     if (!this.fitted && this.W > 0) { this.fit(); this.fitted = true; }
-    this.dirtyBase = true;
+    this.dirtyBase = true; this.scheduleHires();
+  }
+  scheduleHires() { clearTimeout(this.hiresT); this.hiresT = setTimeout(() => this.updateHires(), 280); }
+  updateHires() {
+    if (!this.W || !this.lay) return;
+    const z = this.cam.z, ppu = z * this.dpr, gen = (this.hiresGen = (this.hiresGen || 0) + 1);
+    const top = this.cam.y, bot = this.cam.y + this.H / z, left = this.cam.x, right = this.cam.x + this.W / z;
+    const want = new Set(), jobs = [];
+    for (const l of this.lay) {
+      const id = l.p.img;
+      if (!id || !id.startsWith(MAT) || l.y + l.p.h < top || l.y > bot) continue;
+      const base = S.imgs[id]; if (!base || !base.naturalWidth) continue;
+      const basePpu = base.naturalWidth / l.p.w;
+      if (ppu <= basePpu * 1.15) continue;
+      let x0 = Math.max(0, left), x1 = Math.min(l.p.w, right), y0 = Math.max(0, top - l.y), y1 = Math.min(l.p.h, bot - l.y);
+      if (x1 <= x0 || y1 <= y0) continue;
+      const mx = (x1 - x0) * 0.1, my = (y1 - y0) * 0.1;
+      x0 = Math.max(0, x0 - mx); x1 = Math.min(l.p.w, x1 + mx); y0 = Math.max(0, y0 - my); y1 = Math.min(l.p.h, y1 + my);
+      let sc = ppu;
+      const a = (x1 - x0) * (y1 - y0);
+      if (a * sc * sc > HIRES_MAX) sc = Math.sqrt(HIRES_MAX / a);
+      if (sc <= basePpu * 1.15) continue;
+      const k = this.nb + ':' + l.p.id; want.add(k);
+      const e = hires.get(k);
+      if (e && e.id === id && e.x0 <= x0 + 1 && e.y0 <= y0 + 1 && e.x1 >= x1 - 1 && e.y1 >= y1 - 1 && e.ppu >= sc * 0.9 && e.ppu <= sc * 1.6) continue;
+      jobs.push({ k, id, x0, y0, x1, y1, s: sc });
+    }
+    for (const k of [...hires.keys()]) if (k.startsWith(this.nb + ':') && !want.has(k)) { freeHires(k); this.dirtyBase = true; }
+    for (const j of jobs) {
+      renderMatRegion(j).then((cv) => {
+        if (!cv) return;
+        if (gen !== this.hiresGen || !this.lay) { cv.width = cv.height = 0; return; }
+        freeHires(j.k);
+        hires.set(j.k, { cv, id: j.id, x0: j.x0, y0: j.y0, x1: j.x1, y1: j.y1, ppu: j.s });
+        this.dirtyBase = true;
+      }).catch((err) => console.warn('선명하게 다시 그리기', err));
+    }
   }
   fit() {
     const pad = this.W < 600 ? 8 : 28;
@@ -425,7 +497,7 @@ class Board {
     i = Math.max(0, Math.min(this.lay.length - 1, i));
     this.cam.y = this.lay[i].y - 12 / this.cam.z; this.camChanged();
   }
-  camChanged() { this.clampCam(); this.dirtyBase = true; updatePageBar(); sendView(); }
+  camChanged() { this.clampCam(); this.dirtyBase = true; updatePageBar(); sendView(); this.scheduleHires(); }
   zoomAt(sx, sy, nz) {
     nz = Math.min(8, Math.max(0.12, nz));
     const w = this.toWorld(sx, sy);
@@ -608,9 +680,9 @@ class Board {
     const w = this.toWorld(pos.sx, pos.sy);
     if (tool === 'hand') return this.startPan(e, pos);
     const l = this.pageAtY(w.y);
-    if (tool === 'laser') { if (l) this.addLaser(l, w); this.toolPtr = { id: e.pointerId, tool }; return; }
+    if (tool === 'laser' && S.role !== 'v') { if (l) this.addLaser(l, w); this.toolPtr = { id: e.pointerId, tool }; return; }
     if (!canEdit(this.nb)) {
-      if (!S.viewHint) { S.viewHint = true; toast('선생님 노트는 보기만 할 수 있어요. 끌면 화면이 움직이고, 레이저는 쓸 수 있어요', 3500); }
+      if (!S.viewHint) { S.viewHint = true; toast(S.role === 'v' ? '보조 화면은 보기만 해요. 끌면 화면이 움직여요. 필기는 태블릿에서 해 주세요' : '선생님 노트는 보기만 할 수 있어요. 끌면 화면이 움직이고, 레이저는 쓸 수 있어요', 3500); }
       return this.startPan(e, pos);
     }
     if (tool === 'pen' || tool === 'hl') {
@@ -768,6 +840,20 @@ class Board {
       clearTimeout(this.holdT);
       if (cancel) return this.cancelActive();
       const a = this.active; this.active = null; this.pred = null;
+      // 펜으로 여러 번 문지르면 그 아래 필기를 지움 (굿노트·삼성노트의 문질러 지우기)
+      if (a.s.tool === 'pen' && !a.snapped && S.opt.scratch !== false && C.isScratch(a.s.pts)) {
+        const l = this.layOf(a.pid);
+        const cand = l ? l.p.strokes.filter((s) => canTouchStroke(this.nb, s)) : [];
+        const ids = C.scratchTargets(cand, a.s.pts, a.s.size);
+        if (ids.length) {
+          const gone = cand.filter((s) => ids.includes(s.id)).map(C.clone);
+          doOp(this.nb, { k: 'del', p: a.pid, ids }, { k: 'add', p: a.pid, s: gone });
+          Net.send({ t: 'liveEnd', id: a.s.id }, true);
+          toast(`문질러서 ${ids.length}개 지웠어요`, 1200);
+          this.dirty = true;
+          return;
+        }
+      }
       a.s.pts = a.s.pts.map((p) => [p[0], p[1], p[2]]);
       if (!a.s.shape) delete a.s.shape;
       if (!a.s.sim) delete a.s.sim;
@@ -850,10 +936,11 @@ class Board {
 
 function currentPenColor(nb) {
   if (S.role === 't' && nb === 's') return S.penColor.corr;
+  if (S.role === 's' && nb === 't') return S.penColor.q;
   return S.penColor[nb];
 }
 function setPenColor(nb, c) {
-  if (S.role === 't' && nb === 's') S.penColor.corr = c; else S.penColor[nb] = c;
+  if (S.role === 't' && nb === 's') S.penColor.corr = c; else if (S.role === 's' && nb === 't') S.penColor.q = c; else S.penColor[nb] = c;
   LS.set('penColor', S.penColor);
 }
 
@@ -936,7 +1023,7 @@ function loop() {
 function buildBoards() {
   const host = $('#boards');
   const keep = new Map(S.boards.map((b) => [b.nb, b]));
-  const want = S.split ? (S.role === 't' ? ['t', 's'] : ['s', 't']) : [S.showNb];
+  const want = S.split ? (S.role === 's' ? ['s', 't'] : ['t', 's']) : [S.showNb];
   for (const [nb, b] of keep) if (!want.includes(nb)) { b.destroy(); keep.delete(nb); }
   S.boards = want.map((nb) => keep.get(nb) || new Board(nb, host));
   const splitChanged = S.lastSplit !== S.split; S.lastSplit = S.split;
@@ -947,7 +1034,7 @@ function buildBoards() {
   renderTabs(); updatePageBar(); sendView();
 }
 function renderTabs() {
-  const order = S.role === 't' ? ['t', 's'] : ['s', 't'];
+  const order = S.role === 's' ? ['s', 't'] : ['t', 's'];
   const activeNb = S.active ? S.active.nb : S.showNb;
   $('#tabs').innerHTML = order.map((nb) => `<button data-nb="${nb}" class="${nb === activeNb ? 'on' : ''}">${nbName(nb)}${S.badge[nb] ? '<i class="badge"></i>' : ''}</button>`).join('');
   $('#corrBtn').hidden = !(activeNb === 's');
@@ -961,17 +1048,91 @@ function updatePageBar() {
 }
 function updateFollow() {
   const f = $('#followBtn'), pv = S.peerView;
+  if (S.role === 'v') {
+    f.hidden = false; f.classList.toggle('off', !S.vFollow);
+    f.textContent = S.vFollow ? '따라보기 켜짐' : '따라보기 꺼짐';
+    f.title = '켜 두면 선생님·학생이 쓰는 쪽과 자리로 화면이 따라가요';
+    return;
+  }
   if (!pv || !S.connected) { f.hidden = true; return; }
   const who = S.role === 't' ? '학생' : '선생님';
   f.hidden = false;
   f.textContent = `${who}: ${nbName(pv.nb)} ${pv.i + 1}쪽 보기`;
 }
 function followPeer() {
+  if (S.role === 'v') {
+    S.vFollow = !S.vFollow; updateFollow();
+    if (S.vFollow) { if (S.vViews.s) viewerFollow(S.vViews.s); if (S.vViews.t) viewerFollow(S.vViews.t); }
+    return;
+  }
   const pv = S.peerView; if (!pv) return;
   let b = S.boards.find((x) => x.nb === pv.nb);
   if (!b) { S.showNb = pv.nb; buildBoards(); b = S.boards.find((x) => x.nb === pv.nb); }
   const i = b.lay.findIndex((l) => l.p.id === pv.p);
   b.goPage(i >= 0 ? i : pv.i); S.active = b; renderTabs();
+}
+// ---------- 질문하기: 학생이 선생님 노트 위에 쓰기 ----------
+function setAsk(on, fromPeer = false) {
+  on = !!on;
+  const was = S.askOn; S.askOn = on;
+  if (S.role === 's') {
+    if (!on) {
+      // 선생님 노트에 쓴 것의 실행 취소 기록은 지움 (선생님이 받지 않아요)
+      S.undo = S.undo.filter((e) => e.nb !== 't'); S.redo = S.redo.filter((e) => e.nb !== 't'); updateUndo();
+      for (const b of S.boards) if (b.nb === 't' && b.active) b.cancelActive();
+      if (S.active && S.active.nb === 't' && !S.split) { S.showNb = 's'; buildBoards(); }
+    } else if (!fromPeer) {
+      if (S.split) S.active = S.boards.find((b) => b.nb === 't') || S.active;
+      else { S.showNb = 't'; buildBoards(); }
+      renderToolOptions();
+    }
+    if (!fromPeer) Net.send({ t: 'ask', on }, true);
+    if (on && !was && !fromPeer) toast('선생님 노트에 질문을 써요. 다 쓰면 질문하기를 다시 눌러 끄세요', 3500);
+    if (!on && was && fromPeer) toast('선생님이 질문 쓰기를 마쳤어요');
+  } else if (S.role === 't') {
+    if (!fromPeer) Net.send({ t: 'ask', on }, true);
+    if (on && !was) toast(`${S.peerName || '학생'} 님이 선생님 노트에 질문을 쓰고 있어요`, 3500);
+    Net.fan({ t: 'ask', on });
+  }
+  updateAsk(); renderTabs();
+}
+function updateAsk() {
+  const a = $('#askBtn'), t = $('#askBadge');
+  if (a) { a.hidden = S.role !== 's'; a.classList.toggle('on', S.askOn); a.textContent = S.askOn ? '질문 끝내기' : '질문하기'; }
+  if (t) { t.hidden = !(S.role !== 's' && S.askOn); t.textContent = S.role === 't' ? '학생 질문 중 · 끄기' : '학생 질문 중'; }
+}
+// 선생님: 학생이 선생님 노트에 보낸 필기가 질문하기 범위(자기 필기만)인지
+function askOpOk(op) {
+  if (!S.askOn || !op) return false;
+  if (op.k === 'batch') return Array.isArray(op.ops) && op.ops.every(askOpOk);
+  const pg = C.findPage(S.doc, 't', op.p); if (!pg) return false;
+  const mine = (id) => { const st = pg.strokes.find((x) => x.id === id); return !st || st.by === 's'; };
+  if (op.k === 'add') return Array.isArray(op.s) && op.s.every((x) => x && x.by === 's');
+  if (op.k === 'del' || op.k === 'xf') return Array.isArray(op.ids) && op.ids.every(mine);
+  if (op.k === 'set') return op.map && Object.keys(op.map).every(mine);
+  return false;
+}
+// 보조 화면: 선생님·학생이 보고 있는 쪽으로 화면을 옮김 (같은 노트면 선생님 쪽 우선)
+function viewerFollow(m) {
+  if (!S.vFollow || !m || (m.nb !== 't' && m.nb !== 's')) return;
+  if (m.who === 's' && S.vViews.t && S.vViews.t.nb === m.nb) return;
+  let b = S.boards.find((x) => x.nb === m.nb);
+  if (!b) {
+    if (m.who !== 't') return;
+    S.showNb = m.nb; buildBoards(); b = S.boards.find((x) => x.nb === m.nb); if (!b) return;
+  }
+  const i = b.lay.findIndex((l) => l.p.id === m.p);
+  if (i >= 0 && i !== b.currentIndex()) b.goPage(i);
+}
+// 보조 화면: 지금 쓰고 있는 획이 화면 밖이면 그쪽으로 옮김
+function viewerFollowLive(m) {
+  if (!S.vFollow || !m.a || !m.a.length) return;
+  const b = S.boards.find((x) => x.nb === m.nb); if (!b || !b.W) return;
+  const l = b.layOf(m.p); if (!l) return;
+  const pt = m.a[m.a.length - 1], x = pt[0], y = l.y + pt[1];
+  const z = b.cam.z, vw = b.W / z, vh = b.H / z, mx = vw * 0.12, my = vh * 0.12;
+  if (x >= b.cam.x + mx && x <= b.cam.x + vw - mx && y >= b.cam.y + my && y <= b.cam.y + vh - my) return;
+  b.cam.x = x - vw / 2; b.cam.y = y - vh / 2; b.camChanged();
 }
 let viewT = 0;
 function sendView() {
@@ -986,10 +1147,24 @@ function sendView() {
 // ---------------- 도구 막대 ----------------
 function setTool(t) {
   if (t !== 'lasso') clearSel();
+  if (t !== S.tool) S.prevTool = S.tool;
   S.tool = t;
+  updateSwap();
   $$('#tools .tool[data-tool]').forEach((b) => b.classList.toggle('on', b.dataset.tool === t));
   renderToolOptions();
   for (const b of S.boards) { b.hover = null; b.dirty = true; }
+}
+// 애플펜슬 두 번 톡 대신: 직전 도구로 바로 바꾸는 버튼 (펜 ↔ 지우개 등)
+const TOOL_NAMES = { pen: '펜', hl: '형광펜', eraser: '지우개', lasso: '올가미', hand: '이동', laser: '레이저' };
+function swapTool() { setTool(S.prevTool && S.prevTool !== S.tool ? S.prevTool : (S.tool === 'pen' ? 'eraser' : 'pen')); }
+function updateSwap() {
+  const b = $('#swapBtn'); if (!b) return;
+  b.hidden = S.role === 'v' || S.opt.swap === false;
+  const to = S.prevTool && S.prevTool !== S.tool ? S.prevTool : (S.tool === 'pen' ? 'eraser' : 'pen');
+  const ic = document.querySelector(`#tools .tool[data-tool="${to}"] svg`);
+  b.innerHTML = (ic ? ic.outerHTML : '') + `<span>${TOOL_NAMES[to] || ''}</span>`;
+  b.title = `${TOOL_NAMES[to] || ''}(으)로 바꾸기 (X)`;
+  b.classList.toggle('left', S.opt.swapSide !== 'right');
 }
 function renderToolOptions() {
   const nb = S.active ? S.active.nb : S.showNb;
@@ -1014,6 +1189,9 @@ function renderToolOptions() {
 }
 function bindToolbar() {
   $$('#tools .tool[data-tool]').forEach((b) => b.addEventListener('click', () => setTool(b.dataset.tool)));
+  $('#swapBtn').addEventListener('click', swapTool);
+  $('#askBtn').onclick = () => setAsk(!S.askOn);
+  $('#askBadge').onclick = () => { if (S.role === 't' && S.askOn) setAsk(false); };
   $('#colors').addEventListener('click', (e) => {
     const c = e.target.closest('[data-c]'), em = e.target.closest('[data-em]');
     const nb = S.active ? S.active.nb : S.showNb;
@@ -1081,7 +1259,7 @@ function closePop() { $('#pop').hidden = true; document.removeEventListener('poi
 
 function addPagePop(anchor) {
   const b = S.active;
-  if (!b || !canEdit(b.nb)) return toast('이 노트에는 페이지를 추가할 수 없어요');
+  if (!b || !canPage(b.nb)) return toast('이 노트에는 페이지를 추가할 수 없어요');
   openPop(anchor, `<div class="menu">
     <button data-tpl="blank">빈 페이지</button><button data-tpl="grid">모눈 페이지</button><button data-tpl="lined">줄 페이지</button><button data-tpl="dot">점 페이지</button>
     <hr><button data-imp="1">PDF·사진 가져오기 (문제지 위에 필기)</button></div>`, (pop) => {
@@ -1100,7 +1278,7 @@ function addPages(b, pages) {
   b.goPage(at);
 }
 function deletePage() {
-  const b = S.active; if (!b || !canEdit(b.nb)) return;
+  const b = S.active; if (!b || !canPage(b.nb)) return;
   if (b.lay.length <= 1) return toast('마지막 한 장은 지울 수 없어요');
   const i = b.currentIndex(), pg = C.clone(b.lay[i].p);
   confirmDlg(`${i + 1}쪽을 지울까요?`, '실행 취소로 되돌릴 수 있어요.', '지우기', () => {
@@ -1232,7 +1410,7 @@ async function materialsDialog() {
 function boardFor(nb) {
   let b = S.boards.find((x) => x.nb === nb);
   if (!b) { S.showNb = nb; buildBoards(); renderToolOptions(); b = S.boards.find((x) => x.nb === nb); }
-  if (b && !canEdit(b.nb)) { toast('이 노트에는 넣을 수 없어요'); return null; }
+  if (b && !canPage(b.nb)) { toast('이 노트에는 넣을 수 없어요'); return null; }
   return b;
 }
 async function addMaterial(it, nb, rangeText) {
@@ -1346,7 +1524,7 @@ function importJSON() {
       pathCache.clear();
       for (const b of S.boards) { b.layout(); b.clampCam(); b.dirtyBase = true; }
       scheduleSave(); updatePageBar();
-      if (S.connected) Net.sendState();
+      Net.sendState();
       toast('수업 파일을 불러왔어요');
     } catch (err) { toast('불러오지 못했어요: ' + err.message); }
   };
@@ -1355,9 +1533,9 @@ function importJSON() {
 
 // ---------------- 메뉴 / 대화상자 ----------------
 function menuPop(anchor) {
-  const b = S.active, edit = b && canEdit(b.nb);
+  const b = S.active, edit = b && canPage(b.nb);
   openPop(anchor, `<div class="menu">
-    ${S.role === 't' ? '<button data-m="invite">학생 초대 링크</button>' : ''}
+    ${S.role === 't' ? '<button data-m="invite">학생 초대 링크</button><button data-m="second">PC 보조 화면 연결</button>' : ''}
     <button data-m="books">교재 펼치기</button>
     <button data-m="fit">화면에 맞추기</button>
     ${edit ? `<button data-m="bg">이 페이지 배경 바꾸기</button><button data-m="delpage">이 페이지 지우기</button>` : ''}
@@ -1368,7 +1546,7 @@ function menuPop(anchor) {
       const m = e.target.dataset.m; if (!m) return;
       closePop();
       ({
-        invite: inviteDialog, books: materialsDialog, fit: () => { b.fit(); b.camChanged(); }, delpage: deletePage,
+        invite: inviteDialog, second: secondScreenDialog, books: materialsDialog, fit: () => { b.fit(); b.camChanged(); }, delpage: deletePage,
         bg: () => openPop(anchor, `<div class="menu">${[['blank', '빈 종이'], ['grid', '모눈'], ['lined', '줄'], ['dot', '점']].map(([k, n]) => `<button data-bg="${k}">${n}</button>`).join('')}</div>`, (p2) => { p2.onclick = (ev) => { if (ev.target.dataset.bg) { setBackground(b, ev.target.dataset.bg); closePop(); } }; }),
         png: exportPNG, pdf: exportPDF, json: exportJSON, load: importJSON, settings: settingsDialog, help: helpDialog,
         leave: () => confirmDlg('수업에서 나갈까요?', '노트는 이 기기에 저장돼 있어요. 같은 코드로 다시 들어오면 이어서 쓸 수 있어요.', '나가기', async () => { await saveNow(); Net.close(); location.href = location.pathname; }),
@@ -1415,6 +1593,35 @@ function studentLink() {
   const base = CFG.publicUrl ? siteBase() : (isNativeApp() ? '' : location.origin + location.pathname);
   return base ? base + '?room=' + encodeURIComponent(S.room) : '';
 }
+function viewerKey() {
+  let k = LS.get('vkey:' + S.room, '');
+  if (!k) { k = C.uid(12); LS.set('vkey:' + S.room, k); }
+  return k;
+}
+async function secondScreenDialog() {
+  const link = studentLink();
+  const full = link ? link + '&view=' + encodeURIComponent(viewerKey()) : '';
+  const how = 'PC에서 열면 이 기기의 두 노트(내 노트·학생 노트)와 학생 영상을 큰 화면으로 같이 봐요. 필기는 지금처럼 이 기기에서 하고, PC는 보기만 해요. 소리는 이 기기에서 나고, PC에서도 켤 수 있어요.';
+  if (!full) {
+    dialog(`<h3>PC 보조 화면</h3><p>${how}</p><p>PC에서 수업 링크를 열고 <b>보조 화면으로 보기</b>를 고른 뒤 코드 <b>${esc(S.room)}</b>를 넣어요. 처음 한 번은 이 기기에서 허락해 주면 돼요.</p><div class="btns"><button value="x" class="primary">닫기</button></div>`);
+    return;
+  }
+  dialog(`<h3>PC 보조 화면</h3><p>${how}</p><p>이 링크는 선생님 전용이에요. 학생에게 보내지 마세요.</p>
+    <div class="linkbox" id="lnk">${esc(full)}</div><div class="qr" id="qrBox"></div>
+    <div class="btns"><button type="button" id="cpBtn" class="primary">링크 복사</button>${navigator.share ? '<button type="button" id="shBtn">보내기</button>' : ''}<button value="x">닫기</button></div>`, (f) => {
+    $('#cpBtn', f).onclick = async () => {
+      try { await navigator.clipboard.writeText(full); toast('링크를 복사했어요. PC로 보내서 열어 주세요'); }
+      catch { const r = document.createRange(); r.selectNodeContents($('#lnk', f)); getSelection().removeAllRanges(); getSelection().addRange(r); toast('길게 눌러 복사해 주세요'); }
+    };
+    const sh = $('#shBtn', f);
+    if (sh) sh.onclick = () => navigator.share({ title: '화상과외 노트 보조 화면', url: full }).catch(() => {});
+  });
+  try {
+    if (!window.qrcode) await loadScript('vendor/qrcode.js');
+    const q = window.qrcode(0, 'M'); q.addData(full); q.make();
+    const box = $('#qrBox'); if (box) box.innerHTML = q.createImgTag(4, 8);
+  } catch {}
+}
 async function inviteDialog() {
   const link = studentLink();
   if (!link) {
@@ -1440,12 +1647,16 @@ async function inviteDialog() {
 function helpDialog() {
   dialog(`<h3>사용법</h3><div class="help">
     <p><b>펜 고르기</b> 펜을 한 번 더 누르면 만년필·볼펜·붓펜과 굵기를 고를 수 있어요.</p>
-    <p><b>도형</b> 선이나 동그라미를 그리고 펜을 잠깐 멈추면 반듯해져요. 다시 움직이면 원래대로 돌아와요.</p>
+    <p><b>도형·곡선</b> 직선, 원, 사각형, 삼각형, 원호, 포물선, 물결선을 그리고 펜을 잠깐 멈추면 반듯해져요. 다시 움직이면 원래대로 돌아와요.</p>
+    <p><b>문질러 지우기</b> 펜으로 지울 글씨 위를 여러 번 왔다 갔다 문지르면 그 글씨가 지워져요.</p>
+    <p><b>직전 도구</b> 화면 아래 동그란 버튼을 누르면 바로 전 도구(펜 ↔ 지우개 등)로 바뀌어요. 키보드는 X예요.</p>
     <p><b>실행 취소</b> 두 손가락으로 톡 치면 취소, 세 손가락이면 다시 실행이에요.</p>
     <p><b>화면 이동</b> 두 손가락으로 끌고 벌려요. PC는 휠, Ctrl+휠로 확대해요.</p>
     <p><b>S펜·애플펜슬</b> 펜을 쓰면 손가락은 화면 이동만 해요. S펜 버튼을 누른 채 쓰면 지워져요.</p>
+    <p><b>질문하기</b> 학생이 질문하기를 누르면 선생님 노트 위에 보라색으로 쓸 수 있어요. 선생님은 위의 '학생 질문 중 · 끄기'로 끌 수 있어요.</p>
+    <p><b>PC 보조 화면</b> 선생님 메뉴(⋯)의 'PC 보조 화면 연결' 링크를 PC에서 열면 두 노트와 학생 영상을 큰 화면으로 같이 봐요.</p>
     <p><b>교재</b> 위쪽 교재 버튼에서 고르면 지금 쪽 뒤에 들어가고 상대에게도 보여요.</p>
-    <p><b>단축키</b> P 펜, H 형광펜, E 지우개, L 올가미, Ctrl+Z 취소, PageUp/PageDown 쪽 넘기기</p>
+    <p><b>단축키</b> P 펜, H 형광펜, E 지우개, L 올가미, X 직전 도구, Ctrl+Z 취소, PageUp/PageDown 쪽 넘기기</p>
   </div><div class="btns"><button value="x" class="primary">닫기</button></div>`);
 }
 function settingsDialog() {
@@ -1453,7 +1664,10 @@ function settingsDialog() {
   dialog(`<h3>펜·연결 설정</h3>
     <label class="check"><input type="checkbox" id="optStylus" ${S.opt.stylusOnly ? 'checked' : ''}> 펜으로만 쓰기 (손가락은 화면 이동·확대만)</label>
     <label class="check"><input type="checkbox" id="optAuto" ${S.opt.autoStylus ? 'checked' : ''}> 펜이 감지되면 자동으로 켜기</label>
-    <label class="check"><input type="checkbox" id="optSnap" ${S.opt.snap ? 'checked' : ''}> 그리고 멈추면 도형 반듯하게</label>
+    <label class="check"><input type="checkbox" id="optSnap" ${S.opt.snap ? 'checked' : ''}> 그리고 멈추면 도형·곡선 반듯하게</label>
+    <label class="check"><input type="checkbox" id="optScratch" ${S.opt.scratch !== false ? 'checked' : ''}> 펜으로 여러 번 문지르면 지우기</label>
+    <label class="check"><input type="checkbox" id="optSwap" ${S.opt.swap !== false ? 'checked' : ''}> 직전 도구로 바꾸는 동그란 버튼 보이기</label>
+    <label class="check"><input type="checkbox" id="optSwapR" ${S.opt.swapSide === 'right' ? 'checked' : ''}> 그 버튼을 오른쪽에 두기 (왼손잡이)</label>
     <p>연결이 계속 안 되면 TURN 서버를 넣어 보세요 (선택).</p>
     <label>TURN 주소<input type="text" id="tUrl" placeholder="turn:example.com:3478" value="${esc(turn.urls)}" autocomplete="off"></label>
     <label>아이디<input type="text" id="tUser" value="${esc(turn.username)}" autocomplete="off"></label>
@@ -1463,7 +1677,8 @@ function settingsDialog() {
       d.onclose = null;
       if (d.returnValue !== 'ok') return;
       S.opt.stylusOnly = $('#optStylus', f).checked; S.opt.autoStylus = $('#optAuto', f).checked; S.opt.snap = $('#optSnap', f).checked;
-      LS.set('opt', S.opt);
+      S.opt.scratch = $('#optScratch', f).checked; S.opt.swap = $('#optSwap', f).checked; S.opt.swapSide = $('#optSwapR', f).checked ? 'right' : 'left';
+      LS.set('opt', S.opt); updateSwap();
       const urls = $('#tUrl', f).value.trim();
       if (urls && !/^turns?:[^\s]+$/i.test(urls)) { toast('TURN 주소는 turn: 이나 turns: 로 시작해야 해요. 연결 설정은 저장하지 않았어요', 4500); return; }
       LS.set('turn', { urls, username: $('#tUser', f).value.trim(), credential: $('#tPass', f).value });
@@ -1595,6 +1810,12 @@ const V = {
   setRemote(stream) {
     const v = $('#remoteV');
     $('#remoteEmpty').hidden = true;
+    if (S.role === 't' && this.remote !== stream) { this.remote = stream; Net.relayAll(); }
+    if (S.role === 'v') {
+      if (v.srcObject !== stream) { v.srcObject = stream; v.play().catch(() => {}); }
+      v.muted = !S.vSound; $('#unmuteBtn').hidden = S.vSound;
+      return;
+    }
     // PeerJS는 소리·영상 트랙마다 같은 스트림으로 두 번 알려 줘요. 다시 넣으면 재생이 끊겨서 막아요
     if (v.srcObject === stream) return;
     v.srcObject = stream; v.muted = false;
@@ -1605,6 +1826,7 @@ const V = {
     });
   },
   clearRemote(text = '상대를 기다리는 중') {
+    if (S.role === 't' && this.remote) { this.remote = null; Net.unrelayAll(); }
     $('#remoteV').srcObject = null; $('#unmuteBtn').hidden = true;
     $('#remoteEmpty').hidden = false; $('#remoteEmpty').textContent = text;
   },
@@ -1614,7 +1836,7 @@ function bindVideo() {
   $('#camBtn').onclick = () => V.toggleCam();
   $('#flipBtn').onclick = () => V.flip();
   $('#shareBtn').onclick = () => V.share();
-  $('#unmuteBtn').onclick = () => { const v = $('#remoteV'); v.muted = false; v.play().catch(() => {}); $('#unmuteBtn').hidden = true; };
+  $('#unmuteBtn').onclick = () => { const v = $('#remoteV'); if (S.role === 'v') S.vSound = true; v.muted = false; v.play().catch(() => {}); $('#unmuteBtn').hidden = true; };
   $('#vFold').onclick = () => { $('#video').classList.toggle('fold'); $('#vFold').textContent = $('#video').classList.contains('fold') ? '+' : '–'; clampVideo(); };
   $('#vSize').onclick = () => { const v = $('#video'); const order = ['v-s', 'v-m', 'v-l']; const i = order.findIndex((c) => v.classList.contains(c)); v.classList.remove(...order); v.classList.add(order[(i + 1) % 3]); requestAnimationFrame(clampVideo); };
   // 영상 창 끌어서 옮기기
@@ -1648,10 +1870,12 @@ function clampVideo() {
 // ---------------- 네트워크 (PeerJS / WebRTC) ----------------
 // 선생님이 방장(고정 id), 학생이 접속. 선생님 노트가 기준이고, 학생이 보낸 필기는 번호를 붙여
 // 선생님이 받았다고 알려 줄 때까지 보관했다가, 끊겼다 다시 이어지면 다시 보내요.
+const FAN = new Set(['op', 'live', 'liveEnd', 'laser', 'view', 'asset']);
 const Net = {
   peer: null, conn: null, call: null, q: [], closed: false, stopped: false,
   log: [], seq: 0,                       // 학생: 아직 확인 못 받은 필기
   cands: new Map(), admitQ: [], admitting: null, // 선생님: 들여보낼지 묻는 중인 연결
+  viewers: new Set(),                    // 선생님: PC 보조 화면 연결들
   hb: 0, wd: 0, retryT: 0, openT: 0, lastReconnect: 0,
   opts() {
     const ice = (CFG.iceServers || []).slice();
@@ -1714,7 +1938,7 @@ const Net = {
       if (this.conn && !this.conn.open) { const c = this.conn; this.conn = null; try { c.close(); } catch {} }
       this.status('선생님이 아직 수업방을 열지 않았어요. 기다리는 중', 'wait'); this.retry(3000);
     } else if (t === 'unavailable-id') {
-      this.status('이 수업 코드가 다른 창이나 기기에서 열려 있어요. 그쪽을 닫으면 이어져요', 'bad');
+      this.status('이 수업 코드가 다른 창이나 기기에서 열려 있어요. 그쪽을 닫거나, PC라면 보조 화면으로 들어와 주세요', 'bad');
       try { p.destroy(); } catch {}
     } else if (['network', 'socket-error', 'socket-closed', 'server-error', 'disconnected'].includes(t)) {
       if (!this.liveConn()) this.status('인터넷 연결을 확인하는 중', 'bad');
@@ -1726,7 +1950,7 @@ const Net = {
       if (!this.liveConn()) { this.status('연결 오류: 다시 시도하는 중', 'bad'); this.retry(4000); }
     }
   },
-  retry(ms) { clearTimeout(this.retryT); if (S.role === 's' && !this.stopped && !this.closed) this.retryT = setTimeout(() => this.connect(), ms); },
+  retry(ms) { clearTimeout(this.retryT); if (S.role !== 't' && !this.stopped && !this.closed) this.retryT = setTimeout(() => this.connect(), ms); },
   connect() {
     if (this.closed || this.stopped || !this.peer || this.peer.destroyed || this.liveConn()) return;
     if (this.peer.disconnected || !this.peer.id) { this.reconnectSoon(); return this.retry(2500); }
@@ -1749,12 +1973,13 @@ const Net = {
     c._reas = new C.Reassembler();
     c.on('open', () => this.opened(c));
     c.on('data', (d) => {
-      if (c !== this.conn && !this.cands.has(c)) return;
+      if (c !== this.conn && !this.cands.has(c) && !this.viewers.has(c)) return;
       c._last = Date.now();
       let m = null;
       try { m = c._reas.push(d); } catch (err) { console.warn('알 수 없는 메시지', err); }
       if (!m) return;
       if (this.cands.has(c)) return this.candMessage(c, m);
+      if (this.viewers.has(c)) return this.viewerMessage(c, m);
       try { onMessage(m); } catch (err) { console.error('메시지 처리 오류', m.t, err); }
     });
     c.on('close', () => this.dropped(c));
@@ -1763,16 +1988,21 @@ const Net = {
   opened(c) {
     c._last = Date.now();
     const dc = c.dataChannel;
-    if (dc) { dc.bufferedAmountLowThreshold = 256 * 1024; dc.onbufferedamountlow = () => { if (c === this.conn) this.pump(); }; }
+    if (dc) { dc.bufferedAmountLowThreshold = 256 * 1024; dc.onbufferedamountlow = () => { if (c === this.conn) this.pump(); else if (this.viewers.has(c)) this.pumpV(c); }; }
     if (S.role === 's' && c === this.conn) {
       clearTimeout(this.openT);
       this.status('선생님이 확인하는 중', 'wait');
       this.raw({ t: 'hello', role: 's', name: S.name, dev: S.dev, w: C.docWeight(S.doc), seq: this.seq, has: Object.keys(S.assets).filter((id) => !id.startsWith(MAT)) });
     }
+    if (S.role === 'v' && c === this.conn) {
+      clearTimeout(this.openT);
+      this.status('태블릿에서 허락하기를 기다리는 중', 'wait');
+      this.raw({ t: 'hello', role: 'v', name: S.name, dev: S.dev, key: S.vkey || '' });
+    }
   },
   beat() {
     const now = Date.now();
-    const all = [...this.cands.keys()];
+    const all = [...this.cands.keys(), ...this.viewers];
     if (this.conn) all.push(this.conn);
     for (const c of all) {
       if (!c.open) continue;
@@ -1783,6 +2013,13 @@ const Net = {
     }
   },
   dropped(c) {
+    if (this.viewers.has(c)) {
+      this.viewers.delete(c);
+      if (c._call) { const call = c._call; c._call = null; try { call.close(); } catch {} }
+      try { c.close(); } catch {}
+      toast('PC 보조 화면 연결이 끊겼어요');
+      return;
+    }
     if (this.cands.has(c)) {
       this.cands.delete(c); this.admitQ = this.admitQ.filter((x) => x.c !== c);
       try { c.close(); } catch {}
@@ -1795,15 +2032,20 @@ const Net = {
     V.clearRemote(S.role === 't' ? '학생 연결이 끊겼어요' : '다시 연결하는 중');
     for (const b of S.boards) { b.live.clear(); b.dirty = true; }
     S.peerView = null; updateFollow();
-    if (S.role === 't') this.status(`학생 기다리는 중 · 코드 ${S.room}`, 'wait');
+    if (S.role === 't') { this.status(`학생 기다리는 중 · 코드 ${S.room}`, 'wait'); this.fan({ t: 'peer', on: false }); if (S.askOn) setAsk(false, true); }
     else if (!this.stopped) { this.status('연결이 끊겨 다시 연결하는 중', 'bad'); this.retry(2000); }
   },
   // ----- 선생님: 들여보내기 -----
   candMessage(c, m) {
     if (m.t !== 'hello' || this.cands.get(c)) return;
-    const name = String(m.name || '').trim().slice(0, 20) || '학생';
+    const name = String(m.name || '').trim().slice(0, 20) || (m.role === 'v' ? 'PC' : '학생');
     m.name = name;
     this.cands.set(c, m);
+    if (m.role === 'v') {
+      const key = LS.get('vkey:' + S.room, ''), devs = LS.get('vdev:' + S.room, []);
+      if ((key && m.key === key) || devs.includes(m.dev)) return this.admitViewer(c, m);
+      this.admitQ.push({ c, m }); return this.nextAdmit();
+    }
     const allowed = LS.get('admit:' + S.room, []);
     const cur = this.liveConn();
     if (allowed.includes(name) && (!cur || cur._dev === m.dev || cur._name === name)) return this.admit(c, m);
@@ -1815,6 +2057,22 @@ const Net = {
     if (!it.c.open || !this.cands.has(it.c)) return this.nextAdmit();
     this.admitting = it;
     const cur = this.liveConn(), name = it.m.name;
+    if (it.m.role === 'v') {
+      dialog(`<h3>보조 화면이 연결하려고 해요</h3><p>${esc(name)} 이름으로 들어온 기기가 이 수업의 두 노트와 학생 영상을 보려고 해요. 선생님의 PC가 맞을 때만 허락해 주세요. 보조 화면에서는 쓸 수 없고 보기만 해요.</p><div class="btns"><button value="ok" class="primary">허락</button><button value="no">거절</button></div>`, (f, d) => {
+        d.onclose = () => {
+          d.onclose = null; this.admitting = null;
+          const v = d.returnValue;
+          if (v === 'ok' && it.c.open) {
+            const a = LS.get('vdev:' + S.room, []);
+            if (!a.includes(it.m.dev)) { a.push(it.m.dev); LS.set('vdev:' + S.room, a.slice(-10)); }
+            this.admitViewer(it.c, it.m);
+          } else if (v === 'no') this.reject(it.c, 'denied');
+          else if (it.c.open) { this.admitQ.unshift(it); setTimeout(() => this.nextAdmit(), 4000); return; }
+          this.nextAdmit();
+        };
+      });
+      return;
+    }
     const text = cur ? `지금 ${cur._name || '학생'} 님과 수업 중이에요. 들이면 ${cur._name || '지금 학생'} 님 연결은 끊겨요.` : '이 수업 코드에 처음 들어오는 이름이에요. 아는 학생이면 들여보내 주세요.';
     dialog(`<h3>${esc(name)} 님이 들어오려고 해요</h3><p>${esc(text)}</p><div class="btns"><button value="ok" class="primary">들이기</button><button value="no">거절</button></div>`, (f, d) => {
       d.onclose = () => {
@@ -1845,6 +2103,59 @@ const Net = {
     this.conn = c; this.q = []; c._name = m.name; c._dev = m.dev || 'x'; c._hello = m; c._last = Date.now();
     onMessage(m);
   },
+  // ----- 선생님: PC 보조 화면 -----
+  admitViewer(c, m) {
+    this.cands.delete(c);
+    if (this.viewers.size >= 3) { const old = this.viewers.values().next().value; this.dropped(old); }
+    c._viewer = true; c._name = m.name; c._dev = m.dev || 'x'; c._q = []; c._last = Date.now();
+    this.viewers.add(c);
+    const st = this.liveConn();
+    this.vsend(c, { t: 'hello', role: 't', name: S.name, student: (S.connected && st && st._name) || '' });
+    this.vsend(c, { t: 'state', doc: S.doc });
+    for (const nb of ['t', 's']) for (const p of S.doc.nb[nb].pages) if (p.img && !p.img.startsWith(MAT) && S.assets[p.img]) this.vsend(c, { t: 'asset', id: p.img, d: S.assets[p.img] });
+    if (S.lastView) this.vsend(c, S.lastView);
+    if (S.askOn) this.vsend(c, { t: 'ask', on: true });
+    if (S.peerView && S.connected) this.vsend(c, { ...S.peerView, who: 's' });
+    this.relayTo(c);
+    toast('PC 보조 화면이 연결됐어요');
+  },
+  viewerMessage(c, m) {
+    if (m.t === 'need' && typeof m.id === 'string') loadAsset(m.id).then((d) => { if (d) this.vsend(c, { t: 'asset', id: m.id, d }); });
+    else if (m.t === 'bye') this.dropped(c);
+  },
+  vsend(c, obj) {
+    if (!c || !c.open) return;
+    for (const part of C.splitMessage(JSON.stringify(obj))) c._q.push(part);
+    this.pumpV(c);
+  },
+  pumpV(c) {
+    if (!c.open) return;
+    const dc = c.dataChannel;
+    while (c._q.length && (!dc || dc.bufferedAmount < 1024 * 1024)) {
+      try { c.send(c._q[0]); c._q.shift(); } catch (e) { console.warn(e); break; }
+    }
+  },
+  fan(obj) { if (S.role === 't') for (const c of this.viewers) this.vsend(c, obj); },
+  // 학생 영상을 보조 화면으로 넘겨 줌 (보조 화면은 받기만 해요)
+  relayTo(c) {
+    const st = V.remote;
+    if (!st || !this.peer || this.peer.destroyed || !c.open) return;
+    if (c._call && c._callStream === st) return;
+    if (c._call) { const old = c._call; c._call = null; try { old.close(); } catch {} }
+    let call = null;
+    try { call = this.peer.call(c.peer, st, { metadata: { relay: 1 } }); } catch (err) { console.warn(err); }
+    if (!call) return;
+    c._call = call; c._callStream = st;
+    call.on('close', () => { if (c._call === call) c._call = null; });
+    call.on('error', (e) => console.warn('relay', e));
+  },
+  relayAll() { for (const c of this.viewers) this.relayTo(c); },
+  unrelayAll() {
+    for (const c of this.viewers) {
+      if (c._call) { const call = c._call; c._call = null; try { call.close(); } catch {} }
+      this.vsend(c, { t: 'noVideo' });
+    }
+  },
   ackFor(c) { return (S.doc.acks && S.doc.acks[c && c._dev]) || 0; },
   // 선생님이 처음 쓰는 기기라 노트가 비어 있으면, 학생 기기에 남은 노트를 받아서 이어 감
   welcome() {
@@ -1858,6 +2169,7 @@ const Net = {
     for (const id of used) if (!has.has(id) && S.assets[id]) this.raw({ t: 'asset', id, d: S.assets[id] });
     this.status(`학생 연결됨 · ${c._name || ''}`, 'ok');
     toast(`${c._name || '학생'} 님이 들어왔어요`);
+    this.fan({ t: 'peer', on: true, name: c._name || '' });
     this.raw({ t: 'media', mic: V.micOn, cam: V.camOn });
     sendView();
   },
@@ -1880,6 +2192,12 @@ const Net = {
   },
   // ephemeral=true 이면 연결이 없을 때 버림
   send(obj, ephemeral = false) {
+    if (S.role === 'v') { if (obj.t === 'need' && S.connected) this.raw(obj); return; }
+    if (S.role === 't' && FAN.has(obj.t)) {
+      const o = obj.t === 'view' ? { ...obj, who: 't' } : obj;
+      if (obj.t === 'view') S.lastView = o;
+      this.fan(o);
+    }
     if (S.role === 's' && !ephemeral && (obj.t === 'op' || obj.t === 'asset')) {
       obj.q = ++this.seq; this.log.push(obj); scheduleSave();
       if (S.connected) this.raw(obj);
@@ -1888,10 +2206,18 @@ const Net = {
     if (S.connected) this.raw(obj);
   },
   prune(ack) { if (ack > 0) this.log = this.log.filter((e) => e.q > ack); },
-  sendState() { this.raw({ t: 'state', doc: S.doc, ack: this.ackFor(this.conn) }); },
+  sendState() { this.raw({ t: 'state', doc: S.doc, ack: this.ackFor(this.conn) }); this.fan({ t: 'state', doc: S.doc }); },
   // ----- 영상 통화 -----
   incomingCall(call, p) {
     if (this.peer !== p) return;
+    if (S.role === 'v') {
+      // 보조 화면: 태블릿이 넘겨 주는 학생 영상을 받기만 함
+      if (call.peer !== this.hostId()) { try { call.close(); } catch {} return; }
+      if (this.call && this.call !== call) { const old = this.call; this.call = null; try { old.close(); } catch {} }
+      this.call = call; this.setupCall(call);
+      call.answer(new MediaStream());
+      return;
+    }
     const c = this.liveConn();
     if (S.role !== 't' || !c || !S.connected || call.peer !== c.peer) { try { call.close(); } catch {} return; }
     if (this.call && this.call !== call) { const old = this.call; this.call = null; try { old.close(); } catch {} }
@@ -1913,7 +2239,7 @@ const Net = {
     call.on('close', () => {
       if (this.call !== call) return;
       this.call = null;
-      V.clearRemote(S.connected ? '영상 다시 연결 중' : '상대를 기다리는 중');
+      V.clearRemote(S.role === 'v' ? '학생 영상을 기다리는 중' : S.connected ? '영상 다시 연결 중' : '상대를 기다리는 중');
       if (S.role === 's' && S.connected) setTimeout(() => { if (!this.call && S.connected) this.startCall(); }, 2000);
     });
     call.on('error', (e) => console.warn('call', e));
@@ -1931,6 +2257,7 @@ const Net = {
     this.closed = true;
     clearInterval(this.hb); clearInterval(this.wd); clearTimeout(this.retryT);
     try { this.sendTo(this.conn, { t: 'bye' }); } catch {}
+    for (const c of this.viewers) { try { this.sendTo(c, { t: 'bye' }); } catch {} }
     const p = this.peer;
     setTimeout(() => { try { p && p.destroy(); } catch {} }, 150);
   },
@@ -1940,6 +2267,12 @@ function onMessage(m) {
   switch (m.t) {
     case 'ping': if (S.role === 's') Net.prune(m.ack || 0); break;
     case 'hello': {
+      if (S.role === 'v') {
+        S.peerName = m.student || '';
+        Net.status(`보조 화면 · ${m.name || '선생님'} 수업 (보기만)`, 'ok');
+        $('#vTitle').textContent = S.peerName ? `${S.peerName} 영상` : '학생 영상';
+        break;
+      }
       S.peerName = m.name || '';
       if (S.role === 't') {
         if (S.fresh && C.docWeight(S.doc) === 0 && m.w > 0) {
@@ -1974,6 +2307,13 @@ function onMessage(m) {
       break;
     }
     case 'state': {
+      if (S.role === 'v' && C.validDoc(m.doc)) {
+        S.doc = m.doc; S.connected = true;
+        inflight.clear(); pathCache.clear();
+        for (const b of S.boards) { b.layout(); b.clampCam(); b.dirtyBase = true; }
+        scheduleSave(); updatePageBar(); updateFollow();
+        break;
+      }
       if (S.role !== 's' || !C.validDoc(m.doc)) break;
       S.doc = m.doc;
       if (!S.doc.acks) S.doc.acks = {};
@@ -1985,6 +2325,7 @@ function onMessage(m) {
       for (const b of S.boards) { b.layout(); b.clampCam(); b.dirtyBase = true; b.checkSel(); }
       scheduleSave(); updatePageBar();
       Net.raw({ t: 'media', mic: V.micOn, cam: V.camOn });
+      if (S.askOn) Net.raw({ t: 'ask', on: true });
       sendView();
       Net.startCall();
       break;
@@ -1998,6 +2339,7 @@ function onMessage(m) {
       }
       inflight.delete(m.id);
       addAsset(m.id, m.d);
+      if (S.role === 't') Net.fan({ t: 'asset', id: m.id, d: m.d });
       break;
     }
     case 'need': {
@@ -2008,11 +2350,17 @@ function onMessage(m) {
     case 'op': {
       if (m.nb !== 't' && m.nb !== 's') break;
       if (S.role === 't') {
-        if (m.nb !== 's') break; // 학생은 자기 노트만 고칠 수 있어요
+        // 학생은 자기 노트만, 질문하기 중이면 선생님 노트의 자기 필기도 고칠 수 있어요
         const acks = S.doc.acks || (S.doc.acks = {}), dev = Net.conn && Net.conn._dev;
         if (m.q) { if (m.q <= (acks[dev] || 0)) break; acks[dev] = m.q; }
+        if (m.nb !== 's' && !askOpOk(m.op)) {
+          // 질문하기가 꺼진 뒤 도착한 필기: 받지 않고 학생 화면을 선생님 노트에 맞춤
+          clearTimeout(Net.resyncT); Net.resyncT = setTimeout(() => Net.sendState(), 300);
+          break;
+        }
       }
       applyAny(m.nb, m.op, true);
+      if (S.role === 't') Net.fan({ t: 'op', nb: m.nb, op: m.op });
       break;
     }
     case 'live': {
@@ -2024,18 +2372,36 @@ function onMessage(m) {
         lv.s.pts.push(...m.a); lv.t = Date.now();
         b.dirty = true;
       }
+      if (S.role === 't') Net.fan(m);
+      if (S.role === 'v') viewerFollowLive(m);
       break;
     }
-    case 'liveEnd': for (const b of S.boards) if (b.live.delete(m.id)) b.dirty = true; break;
-    case 'laser': for (const b of S.boards) if (b.nb === m.nb) { b.laser.push({ pid: m.p, x: m.x, y: m.y, t: performance.now(), remote: true }); b.dirty = true; } break;
-    case 'view': S.peerView = m; updateFollow(); break;
-    case 'media': $('#vTitle').textContent = `${S.peerName || (S.role === 't' ? '학생' : '선생님')}${m.mic ? '' : ' · 마이크 꺼짐'}${m.cam ? '' : ' · 카메라 꺼짐'}`; break;
+    case 'liveEnd': for (const b of S.boards) if (b.live.delete(m.id)) b.dirty = true; if (S.role === 't') Net.fan(m); break;
+    case 'laser': for (const b of S.boards) if (b.nb === m.nb) { b.laser.push({ pid: m.p, x: m.x, y: m.y, t: performance.now(), remote: true }); b.dirty = true; } if (S.role === 't') Net.fan(m); break;
+    case 'view':
+      if (S.role === 'v') { if (m.who === 't' || m.who === 's') { S.vViews[m.who] = m; viewerFollow(m); } break; }
+      S.peerView = m; updateFollow();
+      if (S.role === 't') Net.fan({ ...m, who: 's' });
+      break;
+    case 'peer':
+      if (S.role !== 'v') break;
+      S.peerName = m.on ? (m.name || '') : '';
+      $('#vTitle').textContent = m.on ? `${S.peerName || '학생'} 영상` : '학생 영상';
+      if (!m.on) { delete S.vViews.s; V.clearRemote('학생이 나갔어요'); }
+      toast(m.on ? `${S.peerName || '학생'} 님이 들어왔어요` : '학생 연결이 끊겼어요');
+      break;
+    case 'ask': if (S.role === 'v') { S.askOn = !!m.on; updateAsk(); } else setAsk(m.on, true); break;
+    case 'noVideo': if (S.role === 'v') V.clearRemote('학생 영상을 기다리는 중'); break;
+    case 'media':
+      if (S.role === 't') Net.fan({ ...m, who: 's' });
+      if (S.role === 'v' && m.who !== 's') break;
+      $('#vTitle').textContent = `${S.peerName || (S.role === 't' ? '학생' : '선생님')}${m.mic ? '' : ' · 마이크 꺼짐'}${m.cam ? '' : ' · 카메라 꺼짐'}`; break;
     case 'bye': toast('상대가 수업에서 나갔어요'); break;
     case 'denied':
     case 'replaced': {
-      if (S.role !== 's') break;
+      if (S.role === 't') break;
       Net.stopped = true; clearTimeout(Net.retryT);
-      const msg = m.t === 'denied' ? '선생님이 입장을 받지 않았어요' : '다른 기기에서 이 수업에 들어와서 여기 연결은 멈췄어요';
+      const msg = m.t === 'denied' ? (S.role === 'v' ? '태블릿에서 보조 화면을 허락하지 않았어요' : '선생님이 입장을 받지 않았어요') : '다른 기기에서 이 수업에 들어와서 여기 연결은 멈췄어요';
       Net.status(msg, 'bad');
       confirmDlg(msg, m.t === 'denied' ? '이름이 맞는지 확인하고 다시 요청할 수 있어요.' : '이 기기에서 다시 이어서 하려면 다시 연결을 눌러요.', '다시 연결', () => { Net.stopped = false; Net.connect(); });
       break;
@@ -2060,6 +2426,7 @@ function bindKeys() {
     else if (k === ' ') { spaceDown = true; e.preventDefault(); }
     else if (k === 'pagedown' && S.active) { e.preventDefault(); S.active.goPage(S.active.currentIndex() + 1); }
     else if (k === 'pageup' && S.active) { e.preventDefault(); S.active.goPage(S.active.currentIndex() - 1); }
+    else if (!mod && !e.altKey && k === 'x') swapTool();
     else if (!mod && !e.altKey && { p: 'pen', h: 'hl', e: 'eraser', l: 'lasso' }[k]) setTool({ p: 'pen', h: 'hl', e: 'eraser', l: 'lasso' }[k]);
   });
   addEventListener('keyup', (e) => { if (e.key === ' ') spaceDown = false; });
@@ -2072,6 +2439,7 @@ function lobby() {
   polyDialog($('#dlg'));
   const qs = new URLSearchParams(location.search);
   const roomQ = cleanRoom(qs.get('room') || '');
+  S.vkey = (qs.get('view') || '').replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 40);
   $('#nameIn').value = S.name;
   // 카카오톡 안에서 열면 카메라가 안 되는 경우가 많아요
   if (/KAKAOTALK/i.test(navigator.userAgent)) {
@@ -2087,7 +2455,10 @@ function lobby() {
     $$('.role').forEach((b) => b.classList.toggle('on', b.dataset.role === r));
     $('#roomBox').hidden = false;
     const recent = LS.get('recent', []).filter((x) => x.role === r).slice(0, 6);
-    if (r === 't') {
+    if (r === 'v') {
+      $('#roomIn').value = roomQ || recent[0]?.room || LS.get('recent', []).find((x) => x.role === 't')?.room || '';
+      $('#roomHint').textContent = S.vkey ? '태블릿에서 받은 보조 화면 링크라 바로 이어져요.' : '태블릿에서 연 수업 코드를 넣어요. 처음 한 번은 태블릿에서 허락하면 돼요.';
+    } else if (r === 't') {
       $('#roomIn').value = roomQ || recent[0]?.room || ('class-' + C.uid(4));
       $('#roomHint').textContent = '영문 소문자·숫자로 정해요. 학생마다 코드를 하나씩 정해 두면 그 학생 노트가 계속 이어져요 (예: sunju, yejin).';
     } else {
@@ -2095,13 +2466,13 @@ function lobby() {
       $('#roomHint').textContent = roomQ ? '선생님께 받은 링크라 코드가 이미 들어 있어요.' : '선생님께 받은 수업 코드를 넣어요.';
     }
     $('#recent').innerHTML = recent.length ? '<span>최근</span>' + recent.map((x) => `<button type="button" data-r="${esc(x.room)}">${esc(x.room)}</button>`).join('') : '';
-    $('#enterBtn').textContent = r === 't' ? '수업방 열기' : '수업 들어가기';
+    $('#enterBtn').textContent = r === 't' ? '수업방 열기' : r === 'v' ? '보조 화면 열기' : '수업 들어가기';
   };
   $$('.role').forEach((b) => (b.onclick = () => pick(b.dataset.role)));
   $('#recent').onclick = (e) => { if (e.target.dataset.r) $('#roomIn').value = e.target.dataset.r; };
   $('#roomIn').addEventListener('input', (e) => { const c = cleanRoom(e.target.value); if (c !== e.target.value) e.target.value = c; });
   for (const id of ['#nameIn', '#roomIn']) $(id).addEventListener('keydown', (e) => { if (e.key === 'Enter' && role) { e.preventDefault(); $('#enterBtn').click(); } });
-  if (roomQ) pick('s'); else if (LS.get('lastRole', '')) pick(LS.get('lastRole', ''));
+  if (roomQ && S.vkey) pick('v'); else if (roomQ) pick('s'); else if (LS.get('lastRole', '')) pick(LS.get('lastRole', ''));
   let busy = false;
   $('#enterBtn').onclick = async () => {
     if (busy) return;
@@ -2114,6 +2485,7 @@ function lobby() {
     const rec = LS.get('recent', []).filter((x) => !(x.room === room && x.role === role));
     rec.unshift({ room, role }); LS.set('recent', rec.slice(0, 20));
     if (role === 's') history.replaceState(null, '', '?room=' + encodeURIComponent(room));
+    if (role === 'v') history.replaceState(null, '', '?room=' + encodeURIComponent(room) + (S.vkey ? '&view=' + encodeURIComponent(S.vkey) : ''));
     await enter(role, room);
   };
 }
@@ -2121,6 +2493,7 @@ function lobby() {
 async function enter(role, room) {
   S.role = role; S.room = room;
   document.body.classList.toggle('is-t', role === 't');
+  document.body.classList.toggle('is-v', role === 'v');
   $('#lobby').hidden = true; $('#app').hidden = false;
   $$('.t-only').forEach((x) => (x.hidden = role !== 't'));
   const saved = await DB.get('docs', role + ':' + room);
@@ -2128,12 +2501,17 @@ async function enter(role, room) {
   if (!S.doc.acks) S.doc.acks = {};
   S.fresh = !saved;
   if (role === 's' && saved) { Net.log = Array.isArray(saved.log) ? saved.log : []; Net.seq = saved.seq || 0; }
-  S.showNb = role === 't' ? 't' : 's';
-  S.split = role === 't' && innerWidth >= 1200;
-  bindToolbar(); bindVideo(); bindKeys();
+  S.showNb = role === 's' ? 's' : 't';
+  S.split = (role === 't' && innerWidth >= 1200) || (role === 'v' && innerWidth >= 700);
+  bindToolbar(); bindVideo(); bindKeys(); updateAsk();
   buildBoards(); setTool('pen'); updateUndo();
   requestAnimationFrame(loop);
-  V.ready = V.start().catch((err) => { console.warn(err); return V.stream; });
+  if (role === 'v') {
+    // 보조 화면은 카메라·마이크를 쓰지 않아요 (소리 울림 방지)
+    V.ready = Promise.resolve(V.stream); V.camOn = false; V.micOn = false;
+    $('#vTitle').textContent = '학생 영상'; V.clearRemote('학생 영상을 기다리는 중');
+    updateFollow();
+  } else V.ready = V.start().catch((err) => { console.warn(err); return V.stream; });
   Net.start();
   if (role === 't' && !saved) setTimeout(inviteDialog, 600);
   addEventListener('pagehide', () => { saveNow(); });
@@ -2151,4 +2529,4 @@ if ('serviceWorker' in navigator && location.protocol === 'https:' && !isNativeA
   addEventListener('load', () => navigator.serviceWorker.register('sw.js').catch(() => {}));
 }
 // 테스트용으로 내부 상태 노출
-window.__yj = { S, Net, C, V };
+window.__yj = { S, Net, C, V, hires };

@@ -1,7 +1,7 @@
 /* global self, caches, Response */
 // 홈 화면에 설치했을 때 빨리 열리고, 잠깐 인터넷이 끊겨도 앱 화면은 뜨게 해 주는 파일이에요.
 // 수업 자체(영상·필기 주고받기)는 인터넷이 있어야 해요.
-const VER = 'v3';
+const VER = 'v4';
 const SHELL = 'shell-' + VER;
 const LIB = 'lib-' + VER;
 const CORE = [

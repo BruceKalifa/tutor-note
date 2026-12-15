@@ -32,6 +32,7 @@
     <div class="role-row">
       <button class="role" data-role="t"><b>선생님으로 시작</b><span>수업방을 열고 학생을 초대해요</span></button>
       <button class="role" data-role="s"><b>학생으로 참여</b><span>선생님께 받은 수업 코드로 들어가요</span></button>
+      <button class="role role-v" data-role="v"><b>선생님 보조 화면 (PC)</b><span>태블릿에서 연 수업을 PC 큰 화면으로 같이 봐요. 보기만 해요</span></button>
     </div>
     <div id="roomBox" hidden>
       <label class="field">수업 코드<input id="roomIn" maxlength="24" autocapitalize="off" autocomplete="off" spellcheck="false" placeholder="예: sunju"></label>
@@ -75,10 +76,14 @@
       <button id="pasteBtn" class="chip" hidden>붙여넣기</button>
       <button id="corrBtn" class="chip" hidden>첨삭 보기</button>
       <button id="followBtn" class="chip" hidden></button>
+      <button id="askBtn" class="chip" hidden title="선생님 노트 위에 질문을 써요">질문하기</button>
+      <button id="askBadge" class="chip" hidden title="누르면 학생 질문 쓰기를 꺼요"></button>
     </div>
   </nav>
 
   <main id="boards"></main>
+
+  <button id="swapBtn" class="left" hidden title="직전 도구로 바꾸기 (X)"></button>
 
   <div id="pageBar">
     <button id="prevPage" class="pg">‹</button>

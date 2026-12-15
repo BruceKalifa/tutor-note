@@ -98,6 +98,14 @@ b{font-weight:650}
 #pageNo{min-width:64px;height:34px;padding:0 8px;border-radius:999px;text-align:center;font-size:14px;font-variant-numeric:tabular-nums}
 #pageNo:hover{background:var(--soft)}
 
+/* 직전 도구 버튼: 펜을 쥔 채 엄지로 누르기 좋은 자리 */
+#swapBtn{position:absolute;bottom:calc(72px + var(--sab));right:calc(16px + var(--sar));width:58px;height:58px;border-radius:50%;background:var(--paper);border:1px solid var(--line);box-shadow:0 6px 18px rgba(36,86,110,.16);display:grid;place-items:center;align-content:center;gap:1px;z-index:6;color:var(--deep);touch-action:manipulation}
+#swapBtn.left{right:auto;left:calc(16px + var(--sal))}
+#swapBtn[hidden]{display:none}
+#swapBtn svg{width:22px;height:22px;fill:none;stroke:currentColor;stroke-width:1.7;stroke-linecap:round;stroke-linejoin:round}
+#swapBtn span{font-size:10.5px;line-height:1;color:var(--mut)}
+#swapBtn:active{transform:scale(.94);background:var(--soft)}
+
 /* ---------- 영상 ---------- */
 #video{position:absolute;right:calc(12px + var(--sar));top:116px;width:260px;background:var(--paper);border:1px solid var(--line);border-radius:12px;overflow:hidden;box-shadow:0 10px 28px rgba(36,86,110,.14);z-index:8}
 #video.v-s{width:170px}#video.v-l{width:min(440px,70vw)}
@@ -180,4 +188,13 @@ body.dlg-open::after{content:"";position:fixed;inset:0;background:rgba(27,42,51,
   #video.v-m{width:150px}#video.v-l{width:min(300px,80vw)}#video.v-s{width:110px}
   .v-ctl button{font-size:11px}
 }
+/* 선생님 보조 화면(PC): 보기만 */
+.role-v{grid-column:1/-1;background:#f6fafb}
+.role-v b{font-size:14px}
+body.is-v #tools .tool-group:not(:last-child),body.is-v #bookBtn,body.is-v #addPage,body.is-v #swapBtn,body.is-v .v-ctl,body.is-v #localV,body.is-v #pasteBtn{display:none!important}
+body.is-v #tools{min-height:0}
+#followBtn.off{background:var(--paper);border-color:var(--line);color:var(--mut)}
+#askBtn{background:#f3efff;border-color:#ddd2fb;color:#5a3fc0}
+#askBtn.on{background:#7a5af0;border-color:#7a5af0;color:#fff}
+#askBadge{background:#f3efff;border-color:#ddd2fb;color:#5a3fc0}
 @media(prefers-reduced-motion:reduce){*{transition:none!important}}

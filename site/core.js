@@ -298,10 +298,230 @@ export function recognizeShape(raw) {
     }
     return { type: rx === ry ? 'circle' : 'ellipse', pts: e };
   }
-  // 열린 꺾은선 (화살표 꺾임, 각 등)
+  // 열린 선: 꺾은선(각, 화살표 꺾임), 원호, 포물선 중 실제 필기에 가장 가까운 것
+  const cands = [];
   const v = rdp(pts, diag * 0.07);
-  if (v.length <= 5) return { type: 'poly', pts: densify(v) };
+  if (v.length <= 5) cands.push({ type: 'poly', err: polyErr(pts, v), make: () => densify(v) });
+  if (diag >= 30) {
+    const arc = fitArc(pts, diag); if (arc) cands.push(arc);
+    const par = fitParabola(pts, diag); if (par) cands.push(par);
+  }
+  if (cands.length) {
+    cands.sort((p, q) => p.err - q.err);
+    // 꺾은선은 각 변이 곧을 때만 (물결처럼 휜 선은 아래에서 곡선으로 다듬음)
+    const best = cands.find((c) => (c.type === 'poly' ? c.err < Math.max(2.5, diag * 0.008) : c.err < diag * 0.045));
+    if (best) return { type: best.type, pts: best.make() };
+  }
+  // 길게 그린 물결·S자 곡선은 떨림만 다듬어서 매끈하게
+  if (diag >= 60 && path < diag * 4) {
+    const c = smoothCurve(pts, diag);
+    if (c) return { type: 'curve', pts: c };
+  }
   return null;
+}
+
+function polyErr(pts, v) {
+  let e = 0;
+  for (const p of pts) {
+    let m = Infinity;
+    for (let i = 1; i < v.length; i++) m = Math.min(m, distSeg(p[0], p[1], v[i - 1][0], v[i - 1][1], v[i][0], v[i][1]));
+    e += m;
+  }
+  return e / pts.length;
+}
+
+// 3x3 연립방정식 (가우스 소거)
+function solve3(A, b) {
+  const M = A.map((r, i) => r.concat([b[i]]));
+  for (let c = 0; c < 3; c++) {
+    let piv = c;
+    for (let r = c + 1; r < 3; r++) if (Math.abs(M[r][c]) > Math.abs(M[piv][c])) piv = r;
+    if (Math.abs(M[piv][c]) < 1e-12) return null;
+    [M[c], M[piv]] = [M[piv], M[c]];
+    for (let r = 0; r < 3; r++) {
+      if (r === c) continue;
+      const f = M[r][c] / M[c][c];
+      for (let k = c; k < 4; k++) M[r][k] -= f * M[c][k];
+    }
+  }
+  return [M[0][3] / M[0][0], M[1][3] / M[1][1], M[2][3] / M[2][2]];
+}
+
+// 원호: 원 방정식 x²+y²+Dx+Ey+F=0 최소제곱 맞춤
+export function fitArc(pts, diag) {
+  const n = pts.length;
+  let mx = 0, my = 0;
+  for (const p of pts) { mx += p[0] / n; my += p[1] / n; }
+  const A = [[0, 0, 0], [0, 0, 0], [0, 0, 0]], b = [0, 0, 0];
+  for (const p of pts) {
+    const x = p[0] - mx, y = p[1] - my, z = -(x * x + y * y), row = [x, y, 1];
+    for (let i = 0; i < 3; i++) { b[i] += row[i] * z; for (let j = 0; j < 3; j++) A[i][j] += row[i] * row[j]; }
+  }
+  const sol = solve3(A, b); if (!sol) return null;
+  const cx = -sol[0] / 2, cy = -sol[1] / 2, r2 = cx * cx + cy * cy - sol[2];
+  if (!(r2 > 0)) return null;
+  const r = Math.sqrt(r2);
+  if (r > diag * 3 || r < 8) return null;
+  let err = 0, maxE = 0;
+  for (const p of pts) { const e = Math.abs(Math.hypot(p[0] - mx - cx, p[1] - my - cy) - r); err += e; maxE = Math.max(maxE, e); }
+  err /= n;
+  if (err > Math.max(1.5, r * 0.04) || maxE > r * 0.14) return null;
+  // 그린 방향대로 각도를 이어 붙여 얼마나 돌았는지 계산
+  const a0 = Math.atan2(pts[0][1] - my - cy, pts[0][0] - mx - cx);
+  let prev = a0, total = 0, back = 0;
+  for (let i = 1; i < n; i++) {
+    const a = Math.atan2(pts[i][1] - my - cy, pts[i][0] - mx - cx);
+    let d = a - prev; while (d > Math.PI) d -= 2 * Math.PI; while (d < -Math.PI) d += 2 * Math.PI;
+    total += d; prev = a;
+  }
+  prev = a0;
+  for (let i = 1; i < n; i++) {
+    const a = Math.atan2(pts[i][1] - my - cy, pts[i][0] - mx - cx);
+    let d = a - prev; while (d > Math.PI) d -= 2 * Math.PI; while (d < -Math.PI) d += 2 * Math.PI;
+    if (Math.sign(d) !== Math.sign(total)) back += Math.abs(d);
+    prev = a;
+  }
+  const span = Math.abs(total);
+  if (span < 0.35 || span > Math.PI * 1.9 || back > span * 0.12) return null;
+  return {
+    type: 'arc', err,
+    make: () => {
+      const m = Math.max(16, Math.round(span * r / 4));
+      const out = [];
+      for (let i = 0; i <= m; i++) { const t = a0 + total * i / m; out.push([round2(mx + cx + r * Math.cos(t)), round2(my + cy + r * Math.sin(t)), 0.5]); }
+      return out;
+    },
+  };
+}
+
+// 포물선: 가로축·세로축·양 끝을 이은 방향 중 하나를 축으로 y = ax² + bx + c 맞춤
+export function fitParabola(pts, diag) {
+  const n = pts.length, a = pts[0], z = pts[n - 1];
+  const frames = [0, Math.PI / 2];
+  const chord = Math.atan2(z[1] - a[1], z[0] - a[0]);
+  if (Math.hypot(z[0] - a[0], z[1] - a[1]) > diag * 0.4) frames.push(chord);
+  let best = null;
+  frames.forEach((th, fi) => {
+    const c = Math.cos(th), s = Math.sin(th);
+    const q = pts.map((p) => [p[0] * c + p[1] * s, -p[0] * s + p[1] * c]);
+    // 이 축 방향으로 한쪽으로만 가야 함 (되돌아간 거리 6% 이하)
+    let fwd = 0, bwd = 0;
+    for (let i = 1; i < n; i++) { const d = q[i][0] - q[i - 1][0]; if (d > 0) fwd += d; else bwd -= d; }
+    const dir = fwd >= bwd ? 1 : -1, run = Math.max(fwd, bwd), back = Math.min(fwd, bwd);
+    if (run < diag * 0.3 || back > run * 0.06) return;
+    let ux = 0; for (const p of q) ux += p[0] / n;
+    const A = [[0, 0, 0], [0, 0, 0], [0, 0, 0]], b = [0, 0, 0];
+    for (const p of q) {
+      const x = p[0] - ux, row = [x * x, x, 1];
+      for (let i = 0; i < 3; i++) { b[i] += row[i] * p[1]; for (let j = 0; j < 3; j++) A[i][j] += row[i] * row[j]; }
+    }
+    const k = solve3(A, b); if (!k) return;
+    let err = 0, maxE = 0;
+    for (const p of q) { const x = p[0] - ux, e = Math.abs(k[0] * x * x + k[1] * x + k[2] - p[1]); err += e; maxE = Math.max(maxE, e); }
+    err /= n;
+    let x0 = q[0][0], x1 = q[n - 1][0];
+    if ((x1 - x0) * dir < 0) return;
+    const half = Math.abs(x1 - x0) / 2;
+    if (Math.abs(k[0]) * half * half < diag * 0.06) return; // 거의 직선
+    if (err > Math.max(1.5, diag * 0.03) || maxE > diag * 0.1) return;
+    const score = fi < 2 ? err : err * 1.25; // 가로·세로축(그래프)을 조금 더 선호
+    if (!best || score < best.score) {
+      best = {
+        type: 'parabola', err, score,
+        make: () => {
+          const m = Math.max(24, Math.round(Math.abs(x1 - x0) / 4));
+          const out = [];
+          for (let i = 0; i <= m; i++) {
+            const x = x0 + (x1 - x0) * i / m, y = k[0] * (x - ux) * (x - ux) + k[1] * (x - ux) + k[2];
+            out.push([round2(x * c - y * s), round2(x * s + y * c), 0.5]);
+          }
+          return out;
+        },
+      };
+    }
+  });
+  if (best) delete best.score;
+  return best;
+}
+
+// 떨림을 걸러낸 뒤 카트멀-롬 곡선으로 매끈하게
+function smoothCurve(pts, diag) {
+  const v = rdp(pts, Math.max(2, diag * 0.025));
+  if (v.length < 3 || v.length > 24) return null;
+  const P = [v[0]].concat(v, [v[v.length - 1]]);
+  const out = [];
+  for (let i = 1; i < P.length - 2; i++) {
+    const p0 = P[i - 1], p1 = P[i], p2 = P[i + 1], p3 = P[i + 2];
+    const m = Math.max(4, Math.ceil(Math.hypot(p2[0] - p1[0], p2[1] - p1[1]) / 4));
+    for (let k = 0; k < m; k++) {
+      const t = k / m, t2 = t * t, t3 = t2 * t;
+      const f = (a0, a1, a2, a3) => 0.5 * (2 * a1 + (-a0 + a2) * t + (2 * a0 - 5 * a1 + 4 * a2 - a3) * t2 + (-a0 + 3 * a1 - 3 * a2 + a3) * t3);
+      out.push([round2(f(p0[0], p1[0], p2[0], p3[0])), round2(f(p0[1], p1[1], p2[1], p3[1])), 0.5]);
+    }
+  }
+  const last = v[v.length - 1];
+  out.push([round2(last[0]), round2(last[1]), 0.5]);
+  return out;
+}
+
+// ---------- 펜으로 문질러 지우기 ----------
+// 한 방향으로 여러 번 왔다 갔다 한 획인지 (주축에 투영해서 방향이 3번 넘게 크게 바뀌면)
+export function isScratch(raw) {
+  const n = raw.length;
+  if (n < 10) return false;
+  let mx = 0, my = 0;
+  for (const p of raw) { mx += p[0] / n; my += p[1] / n; }
+  let sxx = 0, syy = 0, sxy = 0;
+  for (const p of raw) { const x = p[0] - mx, y = p[1] - my; sxx += x * x; syy += y * y; sxy += x * y; }
+  const th = 0.5 * Math.atan2(2 * sxy, sxx - syy), ux = Math.cos(th), uy = Math.sin(th);
+  const proj = raw.map((p) => (p[0] - mx) * ux + (p[1] - my) * uy);
+  const ext = Math.max(...proj) - Math.min(...proj);
+  if (ext < 10) return false;
+  let path = 0;
+  for (let i = 1; i < n; i++) path += Math.hypot(raw[i][0] - raw[i - 1][0], raw[i][1] - raw[i - 1][1]);
+  if (path < ext * 2.8) return false;
+  const hy = Math.max(4, ext * 0.3);
+  let dir = 0, peak = proj[0], rev = 0;
+  for (const v of proj) {
+    if (dir === 0) { if (Math.abs(v - proj[0]) > hy) { dir = Math.sign(v - proj[0]); peak = v; } continue; }
+    if ((v - peak) * dir > 0) peak = v;
+    else if ((peak - v) * dir > hy) { rev++; dir = -dir; peak = v; }
+  }
+  return rev >= 3;
+}
+
+function hull(pts) {
+  const P = pts.map((p) => [p[0], p[1]]).sort((a, b) => a[0] - b[0] || a[1] - b[1]);
+  if (P.length < 3) return P;
+  const cr = (o, a, b) => (a[0] - o[0]) * (b[1] - o[1]) - (a[1] - o[1]) * (b[0] - o[0]);
+  const lo = [], up = [];
+  for (const p of P) { while (lo.length >= 2 && cr(lo[lo.length - 2], lo[lo.length - 1], p) <= 0) lo.pop(); lo.push(p); }
+  for (let i = P.length - 1; i >= 0; i--) { const p = P[i]; while (up.length >= 2 && cr(up[up.length - 2], up[up.length - 1], p) <= 0) up.pop(); up.push(p); }
+  return lo.slice(0, -1).concat(up.slice(0, -1));
+}
+
+// 문지른 자리에 덮인 획 id들 (획의 절반 이상이 문지른 범위 안에 있고, 문지른 선이 실제로 닿은 획)
+export function scratchTargets(strokes, raw, size = 3) {
+  const H = hull(raw);
+  if (H.length < 3) return [];
+  const margin = Math.max(4, size * 2), r = Math.max(4, size * 1.2);
+  const near = (x, y) => {
+    if (pointInPoly(x, y, H)) return true;
+    for (let i = 0; i < H.length; i++) { const a = H[i], b = H[(i + 1) % H.length]; if (distSeg(x, y, a[0], a[1], b[0], b[1]) <= margin) return true; }
+    return false;
+  };
+  const step = Math.max(1, Math.floor(raw.length / 120));
+  const out = [];
+  for (const s of strokes) {
+    if (!s.pts || !s.pts.length) continue;
+    let inside = 0;
+    for (const p of s.pts) if (near(p[0], p[1])) inside++;
+    if (inside / s.pts.length < 0.5) continue;
+    let hit = false;
+    for (let i = 0; i < raw.length && !hit; i += step) hit = strokeHit(s, raw[i][0], raw[i][1], r);
+    if (hit) out.push(s.id);
+  }
+  return out;
 }
 
 // ---------- 메시지 분할 전송 ----------
