@@ -1,0 +1,126 @@
+<!DOCTYPE html>
+<html lang="ko">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no, viewport-fit=cover">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="mobile-web-app-capable" content="yes">
+<meta name="theme-color" content="#eef6f8">
+<meta name="apple-mobile-web-app-status-bar-style" content="default">
+<meta name="apple-mobile-web-app-title" content="과외노트">
+<meta name="description" content="카메라로 얼굴을 보며 선생님과 학생이 같은 노트에 풀이하고 첨삭하는 화상과외 노트">
+<link rel="manifest" href="manifest.webmanifest">
+<link rel="apple-touch-icon" href="icons/icon-192.png">
+<title>화상과외 노트</title>
+<link rel="stylesheet" href="style.css">
+<link rel="icon" href="icons/icon.svg" type="image/svg+xml">
+<script src="config.js"></script>
+<script src="vendor/peerjs.min.js"></script>
+</head>
+<body>
+
+<!-- 시작 화면 -->
+<section id="lobby">
+  <div class="lobby-card">
+    <div class="brand">
+      <svg viewBox="0 0 34 34" aria-hidden="true"><rect x="3" y="2" width="26" height="30" rx="4" fill="#fff" stroke="#24566e" stroke-width="1.6"/><path d="M8 10h16M8 15h16M8 20h10" stroke="#cfe0e8" stroke-width="1.4"/><path d="M9 25c3-1 5-7 8-7s2 5 7 2" stroke="#2f7fb5" stroke-width="2.2" fill="none" stroke-linecap="round"/><circle cx="27" cy="8" r="3" fill="#ff7a59"/></svg>
+      <h1>화상과외 노트<svg class="uline" viewBox="0 0 200 10" preserveAspectRatio="none" aria-hidden="true"><path d="M2 7c40-4 90-5 196-2" stroke="#9fd3f2" stroke-width="5" fill="none" stroke-linecap="round"/></svg></h1>
+    </div>
+    <p class="sub">카메라로 얼굴을 보면서, 선생님과 학생이 같은 노트에 실시간으로 풀이하고 첨삭해요.</p>
+    <p class="inapp" id="inapp" hidden></p>
+    <label class="field">이름<input id="nameIn" maxlength="20" placeholder="이름"></label>
+    <div class="role-row">
+      <button class="role" data-role="t"><b>선생님으로 시작</b><span>수업방을 열고 학생을 초대해요</span></button>
+      <button class="role" data-role="s"><b>학생으로 참여</b><span>선생님께 받은 수업 코드로 들어가요</span></button>
+    </div>
+    <div id="roomBox" hidden>
+      <label class="field">수업 코드<input id="roomIn" maxlength="24" autocapitalize="off" autocomplete="off" spellcheck="false" placeholder="예: sunju"></label>
+      <p class="hint" id="roomHint"></p>
+      <div id="recent"></div>
+      <button id="enterBtn" class="primary big">들어가기</button>
+    </div>
+    <p class="foot">영상과 필기는 두 기기 사이에 바로(P2P) 오가요. 수업 노트는 이 기기 브라우저에도 저장돼요.</p>
+  </div>
+</section>
+
+<!-- 수업 화면 -->
+<section id="app" hidden>
+  <header id="top">
+    <div class="conn"><i id="connDot"></i><span id="connText">연결 준비 중</span></div>
+    <div class="tabs" id="tabs"></div>
+    <div class="top-right">
+      <button id="bookBtn" class="icon-btn ghost" title="교재 펼치기">교재</button>
+      <button id="splitBtn" class="icon-btn wide-only" title="두 노트 나란히 보기">나란히</button>
+      <button id="inviteBtn" class="icon-btn t-only" title="학생 초대">초대</button>
+      <button id="menuBtn" class="icon-btn" title="메뉴">⋯</button>
+    </div>
+  </header>
+
+  <nav id="tools">
+    <div class="tool-group">
+      <button class="tool" data-tool="pen" title="펜 (P)"><svg viewBox="0 0 24 24"><path d="M4 20l1.5-5L16 4.5a2.1 2.1 0 013 3L8.5 18 4 20z"/></svg></button>
+      <button class="tool" data-tool="hl" title="형광펜 (H)"><svg viewBox="0 0 24 24"><path d="M5 19h6M9 15l-2-2 8-8 4 4-8 8-2-2z"/><path d="M9 15l-3 3h4"/></svg></button>
+      <button class="tool" data-tool="eraser" title="지우개 (E)"><svg viewBox="0 0 24 24"><path d="M8 20h12M5 15l9-9 5 5-8 8H8z"/></svg></button>
+      <button class="tool" data-tool="lasso" title="올가미 선택 (L)"><svg viewBox="0 0 24 24"><path d="M12 5c5 0 8 2 8 5s-4 5-8 5-8-2-8-5 3-5 8-5z" stroke-dasharray="3 2"/><path d="M6 13c-1 3 0 5 2 6"/></svg></button>
+      <button class="tool" data-tool="hand" title="화면 이동 (스페이스)"><svg viewBox="0 0 24 24"><path d="M8 13V6a1.5 1.5 0 013 0v5m0-6a1.5 1.5 0 013 0v6m0-5a1.5 1.5 0 013 0v7c0 4-2.5 7-6 7-3 0-4.5-1.5-6-4l-2-3.5a1.5 1.5 0 012.5-1.6L8 13"/></svg></button>
+      <button class="tool" data-tool="laser" title="레이저 포인터"><svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="3.2"/><path d="M12 3v3M12 18v3M3 12h3M18 12h3"/></svg></button>
+    </div>
+    <div class="tool-group" id="colors"></div>
+    <div class="tool-group" id="sizes"></div>
+    <div class="tool-group">
+      <button id="undoBtn" class="tool" title="실행 취소 (두 손가락 탭)"><svg viewBox="0 0 24 24"><path d="M9 14L4 9l5-5"/><path d="M4 9h10a6 6 0 010 12h-3"/></svg></button>
+      <button id="redoBtn" class="tool" title="다시 실행 (세 손가락 탭)"><svg viewBox="0 0 24 24"><path d="M15 14l5-5-5-5"/><path d="M20 9H10a6 6 0 000 12h3"/></svg></button>
+    </div>
+    <div class="tool-group">
+      <button id="pasteBtn" class="chip" hidden>붙여넣기</button>
+      <button id="corrBtn" class="chip" hidden>첨삭 보기</button>
+      <button id="followBtn" class="chip" hidden></button>
+    </div>
+  </nav>
+
+  <main id="boards"></main>
+
+  <div id="pageBar">
+    <button id="prevPage" class="pg">‹</button>
+    <button id="pageNo" title="페이지로 이동">1 / 1</button>
+    <button id="nextPage" class="pg">›</button>
+    <button id="addPage" class="pg" title="페이지 추가">＋</button>
+  </div>
+
+  <!-- 영상 -->
+  <div id="video" class="v-m">
+    <div class="v-head" id="vHead"><span id="vTitle">영상</span><button id="vSize" title="크기">⤢</button><button id="vFold" title="접기">–</button></div>
+    <div class="v-body">
+      <video id="remoteV" autoplay playsinline></video>
+      <div id="remoteEmpty">상대를 기다리는 중</div>
+      <video id="localV" autoplay playsinline muted></video>
+      <button id="unmuteBtn" hidden>소리 켜기</button>
+    </div>
+    <div class="v-ctl">
+      <button id="micBtn" title="마이크">마이크</button>
+      <button id="camBtn" title="카메라">카메라</button>
+      <button id="flipBtn" title="앞/뒤 카메라">전환</button>
+      <button id="shareBtn" class="wide-only" title="화면 공유">화면공유</button>
+    </div>
+  </div>
+
+  <!-- 선택 메뉴 -->
+  <div id="selBar" hidden>
+    <button data-sel="copy">복사</button>
+    <button data-sel="dup">복제</button>
+    <button data-sel="color">색 바꾸기</button>
+    <button data-sel="del" class="danger">삭제</button>
+  </div>
+
+  <div id="pop" hidden></div>
+  <div id="toast"></div>
+</section>
+
+<!-- 대화상자 -->
+<dialog id="dlg"><form method="dialog" id="dlgForm"></form></dialog>
+<input type="file" id="fileIn" accept="application/pdf,image/*" hidden>
+<input type="file" id="jsonIn" accept=".json,application/json" hidden>
+
+<script type="module" src="app.js"></script>
+</body>
+</html>

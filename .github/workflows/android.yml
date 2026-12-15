@@ -1,0 +1,133 @@
+# 안드로이드 앱(APK) 빌드: 앱 화면이 바뀌면 APK를 새로 만들어 "안드로이드 앱 (최신)" 릴리스에 올려요.
+# 받는 주소는 늘 같아요: https://github.com/<아이디>/<저장소>/releases/download/apk-latest/tutor-note.apk
+# (교재 PDF만 바꿨을 때는 다시 만들지 않아요. 앱은 사이트의 교재 폴더를 바로 읽어요.)
+name: 안드로이드 앱 빌드
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - 'site/**'
+      - '!site/materials/**'
+      - 'scripts/**'
+      - 'android-config/**'
+      - 'package.json'
+      - 'package-lock.json'
+      - 'capacitor.config.json'
+      - '.github/workflows/android.yml'
+
+permissions:
+  contents: write
+  pages: read
+
+concurrency:
+  group: apk
+  cancel-in-progress: true
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@v5
+
+      - uses: actions/setup-node@v5
+        with:
+          node-version: 24
+          cache: npm
+
+      - uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: 21
+
+      - uses: android-actions/setup-android@v3
+
+      - name: 도구 설치
+        run: npm ci --no-audit --no-fund
+
+      - name: 사이트 주소 알아내기
+        id: site
+        run: |
+          url="$(gh api "repos/${GITHUB_REPOSITORY}/pages" --jq .html_url 2>/dev/null || true)"
+          if [ -z "$url" ]; then
+            owner="$(echo "${GITHUB_REPOSITORY%%/*}" | tr '[:upper:]' '[:lower:]')"
+            repo="${GITHUB_REPOSITORY#*/}"
+            if [ "$(echo "$repo" | tr '[:upper:]' '[:lower:]')" = "${owner}.github.io" ]; then
+              url="https://${owner}.github.io/"
+            else
+              url="https://${owner}.github.io/${repo}/"
+            fi
+          fi
+          echo "사이트 주소: $url"
+          echo "url=$url" >> "$GITHUB_OUTPUT"
+
+      - name: 앱 화면 파일 준비
+        run: node scripts/build-app-web.mjs "${{ steps.site.outputs.url }}"
+
+      - name: 안드로이드 프로젝트 만들기
+        run: |
+          npx cap add android
+          npx cap sync android
+
+      - name: 서명 열쇠 (있으면 내 열쇠, 없으면 공용 열쇠)
+        env:
+          KS_B64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          KS_PASS: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          KS_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          KS_KEY_PASS: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: |
+          if [ -n "$KS_B64" ] && [ -n "$KS_PASS" ] && [ -n "$KS_ALIAS" ]; then
+            echo "$KS_B64" | base64 -d > "$RUNNER_TEMP/yj.keystore"
+            {
+              echo "YJ_KEYSTORE=$RUNNER_TEMP/yj.keystore"
+              echo "YJ_STORE_PASSWORD=$KS_PASS"
+              echo "YJ_KEY_ALIAS=$KS_ALIAS"
+              echo "YJ_KEY_PASSWORD=${KS_KEY_PASS:-$KS_PASS}"
+            } >> "$GITHUB_ENV"
+            echo "내 서명 열쇠를 써요"
+          else
+            echo "공용 서명 열쇠를 써요"
+          fi
+
+      - name: 안드로이드 설정 손보기
+        run: node scripts/prepare-android.mjs
+
+      - name: 안드로이드 SDK 준비
+        run: |
+          sdk="$(grep -oE 'compileSdkVersion *= *[0-9]+' android/variables.gradle | grep -oE '[0-9]+$')"
+          echo "compileSdk: $sdk"
+          yes | sdkmanager --licenses > /dev/null || true
+          sdkmanager "platforms;android-${sdk}" "platform-tools"
+
+      - name: APK 만들기
+        working-directory: android
+        run: |
+          chmod +x gradlew
+          ./gradlew assembleRelease --no-daemon --stacktrace
+
+      - name: APK 이름 정리
+        run: |
+          apk="$(ls android/app/build/outputs/apk/release/*.apk | head -n 1)"
+          test -n "$apk"
+          cp "$apk" tutor-note.apk
+          ls -la tutor-note.apk
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: tutor-note-apk
+          path: tutor-note.apk
+
+      - name: 릴리스에 올리기
+        run: |
+          notes="휴대폰에서 tutor-note.apk 를 눌러 내려받아 설치해요. (출처를 알 수 없는 앱 설치를 한 번 허용해야 할 수 있어요.) 빌드: ${GITHUB_SHA::7}"
+          if gh release view apk-latest > /dev/null 2>&1; then
+            gh release upload apk-latest tutor-note.apk --clobber
+            gh release edit apk-latest --notes "$notes"
+          else
+            gh release create apk-latest tutor-note.apk --title "안드로이드 앱 (최신)" --notes "$notes" --target "$GITHUB_SHA"
+          fi
+          echo "받는 주소: https://github.com/${GITHUB_REPOSITORY}/releases/download/apk-latest/tutor-note.apk"

@@ -1,0 +1,20 @@
+{
+  "name": "video-tutoring-note",
+  "version": "1.0.0",
+  "private": true,
+  "description": "화상과외 노트 — 웹(GitHub Pages)과 안드로이드 앱",
+  "type": "module",
+  "scripts": {
+    "materials": "node scripts/make-materials.mjs",
+    "app:web": "node scripts/build-app-web.mjs",
+    "app:android": "npx cap add android && node scripts/prepare-android.mjs"
+  },
+  "engines": { "node": ">=24" },
+  "devDependencies": {
+    "@capacitor/android": "9.2.0",
+    "@capacitor/cli": "9.2.0",
+    "@capacitor/core": "9.2.0",
+    "@capacitor/filesystem": "9.0.0",
+    "@capacitor/share": "9.0.2"
+  }
+}
