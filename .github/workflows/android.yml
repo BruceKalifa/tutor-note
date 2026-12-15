@@ -98,10 +98,19 @@ jobs:
 
       - name: 안드로이드 SDK 준비
         run: |
-          sdk="$(grep -oE 'compileSdkVersion *= *[0-9]+' android/variables.gradle | grep -oE '[0-9]+$')"
+          sdk="$(grep -oE 'compileSdkVersion *= *[0-9]+(\.[0-9]+)?' android/variables.gradle | grep -oE '[0-9]+(\.[0-9]+)?$')"
           echo "compileSdk: $sdk"
           yes | sdkmanager --licenses > /dev/null || true
-          sdkmanager "platforms;android-${sdk}" "platform-tools"
+          list="$(sdkmanager --list)"
+          if echo "$list" | grep -qE "^[[:space:]]*platforms;android-${sdk}([[:space:]]|\|)"; then
+            pkg="platforms;android-${sdk}"
+          elif echo "$list" | grep -qE "^[[:space:]]*platforms;android-${sdk}\.0([[:space:]]|\|)"; then
+            pkg="platforms;android-${sdk}.0"
+          else
+            pkg="platforms;android-${sdk}"
+          fi
+          echo "installing: $pkg"
+          sdkmanager "$pkg" "platform-tools"
 
       - name: APK 만들기
         working-directory: android
