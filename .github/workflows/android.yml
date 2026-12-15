@@ -44,7 +44,7 @@ jobs:
           distribution: temurin
           java-version: 21
 
-      - uses: android-actions/setup-android@v3
+      - uses: android-actions/setup-android@v4
 
       - name: 도구 설치
         run: npm ci --no-audit --no-fund
