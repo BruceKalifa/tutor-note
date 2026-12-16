@@ -1654,6 +1654,7 @@ function helpDialog() {
     <p><b>화면 이동</b> 두 손가락으로 끌고 벌려요. PC는 휠, Ctrl+휠로 확대해요.</p>
     <p><b>S펜·애플펜슬</b> 펜을 쓰면 손가락은 화면 이동만 해요. S펜 버튼을 누른 채 쓰면 지워져요.</p>
     <p><b>질문하기</b> 학생이 질문하기를 누르면 선생님 노트 위에 보라색으로 쓸 수 있어요. 선생님은 위의 '학생 질문 중 · 끄기'로 끌 수 있어요.</p>
+    <p><b>카메라 고르기</b> PC에서는 영상 창의 '전환'을 누르면 카메라 목록이 나와요. 휴대폰·태블릿에서는 앞/뒤 카메라가 바뀌어요.</p>
     <p><b>PC 보조 화면</b> 선생님 메뉴(⋯)의 'PC 보조 화면 연결' 링크를 PC에서 열면 두 노트와 학생 영상을 큰 화면으로 같이 봐요.</p>
     <p><b>교재</b> 위쪽 교재 버튼에서 고르면 지금 쪽 뒤에 들어가고 상대에게도 보여요.</p>
     <p><b>단축키</b> P 펜, H 형광펜, E 지우개, L 올가미, X 직전 도구, Ctrl+Z 취소, PageUp/PageDown 쪽 넘기기</p>
@@ -1687,19 +1688,73 @@ function settingsDialog() {
   });
 }
 // ---------------- 영상 ----------------
+// 휴대폰·태블릿은 앞/뒤 카메라 '전환', PC는 카메라 목록에서 고르기
+const CAM_LIST = !(/Android|iPhone|iPad/i.test(navigator.userAgent) || (navigator.maxTouchPoints > 1 && /Macintosh/i.test(navigator.userAgent)));
+async function camPop(anchor) {
+  if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) return toast('이 브라우저에서는 카메라를 쓸 수 없어요');
+  const list = await V.cams(), cur = V.camId();
+  if (!list.length || !list.some((d) => d.label)) return toast('카메라를 찾지 못했어요. 카메라 권한을 허용했는지 확인해 주세요', 5000);
+  openPop(anchor, `<h4>카메라 고르기</h4><div class="menu">${list.map((d, i) => `<button data-cam="${i}"${d.deviceId === cur ? ' class="on" aria-current="true"' : ''}>${esc(d.label || '카메라 ' + (i + 1))}</button>`).join('')}</div>`, (pop) => {
+    pop.onclick = (e) => { const b = e.target.closest('[data-cam]'); if (!b) return; closePop(); V.pickCam(list[+b.dataset.cam]); };
+  });
+}
 const V = {
   stream: new MediaStream(), camTrack: null, micTrack: null, dummyV: null, dummyA: null,
-  facing: 'user', camOn: true, micOn: true, sharing: null, ready: null,
+  facing: 'user', camOn: true, micOn: true, sharing: null, ready: null, picking: false,
+  // ---- PC에서 카메라 고르기 (OBS Virtual Camera 같은 가상 카메라 포함). 고른 카메라는 이 기기에 기억해요 ----
+  async cams() {
+    try { return (await navigator.mediaDevices.enumerateDevices()).filter((d) => d.kind === 'videoinput' && d.deviceId); } catch { return []; }
+  },
+  camId() { try { return (this.camTrack && this.camTrack.readyState === 'live' && this.camTrack.getSettings().deviceId) || ''; } catch { return ''; } },
+  // 기억해 둔 카메라로 먼저 열고, 없어졌거나 안 열리면 예전 방식(video)으로 열어요
+  async openCam(video, audio) {
+    const ask = (v) => navigator.mediaDevices.getUserMedia(audio ? { video: v, audio } : { video: v });
+    const saved = CAM_LIST ? LS.get('cam', null) : null;
+    if (!saved || !saved.id) return ask(video);
+    const exact = (id) => { const v = { ...video, deviceId: { exact: id } }; delete v.facingMode; return v; };
+    try { return await ask(exact(saved.id)); } catch (err) {
+      if (err && err.name === 'NotAllowedError') throw err;
+      // 브라우저가 카메라 번호를 새로 매겼으면 이름으로 다시 찾음
+      const same = saved.label && (await this.cams()).find((d) => d.label === saved.label && d.deviceId !== saved.id);
+      if (same) { try { const s = await ask(exact(same.deviceId)); LS.set('cam', { id: same.deviceId, label: same.label }); return s; } catch {} }
+      const s = await ask(video);
+      toast(`고른 카메라(${saved.label || '이름 없음'})를 열지 못해서 기본 카메라로 켰어요`, 6000);
+      return s;
+    }
+  },
+  async pickCam(dev) {
+    if (this.picking) return;
+    if (dev.deviceId === this.camId()) { LS.set('cam', { id: dev.deviceId, label: dev.label }); return; }
+    this.picking = true;
+    try {
+      const old = this.camTrack, had = !!old;
+      // 새 카메라가 켜진 다음에 예전 카메라를 꺼서, 실패해도 보던 화면이 그대로 남아요
+      const s = await navigator.mediaDevices.getUserMedia({ video: { deviceId: { exact: dev.deviceId }, width: { ideal: 640 }, height: { ideal: 480 }, frameRate: { ideal: 24 } } });
+      this.camTrack = s.getVideoTracks()[0];
+      if (had) this.camTrack.enabled = this.camOn; else this.camOn = true;   // 카메라를 꺼 둔 중이면 꺼진 채로
+      this.facing = this.camTrack.getSettings().facingMode === 'environment' ? 'environment' : 'user';
+      if (!this.sharing) { await this.replaceVideo(this.camTrack); $('#localV').classList.toggle('back', this.facing === 'environment'); }
+      if (old && old.readyState !== 'ended') old.stop();
+      LS.set('cam', { id: dev.deviceId, label: dev.label });
+      toast((dev.label || '고른 카메라') + (this.camOn ? '로 바꿨어요' : '로 바꿨어요 (지금은 카메라 꺼짐)'));
+      this.ui(); Net.send({ t: 'media', mic: this.micOn, cam: this.camOn }, true);
+    } catch (err) {
+      const why = err && err.name;
+      toast(why === 'NotAllowedError' ? '카메라 권한이 없어요. 주소창 옆 권한 설정에서 허용해 주세요'
+        : why === 'NotReadableError' || why === 'AbortError' ? '다른 프로그램이 이 카메라를 쓰고 있어서 열지 못했어요'
+          : '이 카메라를 열지 못했어요', 5000);
+    } finally { this.picking = false; }
+  },
   async start() {
     let st = null;
     if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
       toast('이 브라우저에서는 카메라를 쓸 수 없어요. 크롬이나 사파리로 열어 주세요', 5000);
     } else {
       try {
-        st = await navigator.mediaDevices.getUserMedia({
-          video: { facingMode: 'user', width: { ideal: 640 }, height: { ideal: 480 }, frameRate: { ideal: 24 } },
-          audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true },
-        });
+        st = await this.openCam(
+          { facingMode: 'user', width: { ideal: 640 }, height: { ideal: 480 }, frameRate: { ideal: 24 } },
+          { echoCancellation: true, noiseSuppression: true, autoGainControl: true },
+        );
       } catch {
         try { st = await navigator.mediaDevices.getUserMedia({ audio: true }); toast('카메라를 쓸 수 없어 소리만 연결해요'); }
         catch { toast('카메라·마이크 권한이 없어요. 주소창 옆 권한 설정에서 허용해 주세요', 5000); }
@@ -1754,7 +1809,7 @@ const V = {
   async toggleCam() {
     if (!this.camTrack || this.camTrack.readyState === 'ended') {
       try {
-        const s = await navigator.mediaDevices.getUserMedia({ video: { facingMode: this.facing, width: { ideal: 640 }, height: { ideal: 480 } } });
+        const s = await this.openCam({ facingMode: this.facing, width: { ideal: 640 }, height: { ideal: 480 } });
         this.camTrack = s.getVideoTracks()[0];
         if (!this.sharing) await this.replaceVideo(this.camTrack);
         this.camOn = true;
@@ -1834,7 +1889,8 @@ const V = {
 function bindVideo() {
   $('#micBtn').onclick = () => V.toggleMic();
   $('#camBtn').onclick = () => V.toggleCam();
-  $('#flipBtn').onclick = () => V.flip();
+  $('#flipBtn').onclick = (e) => (CAM_LIST ? camPop(e.currentTarget) : V.flip());
+  if (CAM_LIST) { $('#flipBtn').textContent = '전환 ▾'; $('#flipBtn').title = '카메라 고르기'; }
   $('#shareBtn').onclick = () => V.share();
   $('#unmuteBtn').onclick = () => { const v = $('#remoteV'); if (S.role === 'v') S.vSound = true; v.muted = false; v.play().catch(() => {}); $('#unmuteBtn').hidden = true; };
   $('#vFold').onclick = () => { $('#video').classList.toggle('fold'); $('#vFold').textContent = $('#video').classList.contains('fold') ? '+' : '–'; clampVideo(); };
