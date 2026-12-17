@@ -29,6 +29,7 @@ const S = {
   undo: [], redo: [], clip: null,
   boards: [], active: null, split: false, showNb: null, lastPage: {}, hwMode: false,
   hideCorr: false, badge: {}, peerView: null, lastView: null,
+  lead: false, leadKey: '',          // 학생 화면 같이 넘기기: 켜졌는지 / (학생) 마지막으로 따라간 쪽
   vFollow: true, vViews: {}, vSound: false, vkey: '', askOn: false, askWho: '',
   vWrite: false,                     // 보조 화면: 수업을 연 기기가 쓰기를 받아 주는지
   second: false, own: false,         // 학생: 필기만 하는 둘째 기기인지 / 내 다른 기기가 함께 들어와 있는지
@@ -1275,6 +1276,7 @@ function updatePageBar() {
   $('#pageNo').textContent = `${b.currentIndex() + 1} / ${b.lay.length}`;
 }
 function updateFollow() {
+  updateLead();
   const f = $('#followBtn'), pv = S.peerView;
   if (S.role === 'v') {
     f.hidden = false; f.classList.toggle('off', !S.vFollow);
@@ -1369,6 +1371,39 @@ function followView(m, lead) {
     if (i >= 0 && i !== b.currentIndex()) b.goPage(i);
   });
 }
+// ---------- 학생 화면 같이 넘기기: 선생님이 다른 노트·쪽으로 가면 학생 화면도 따라감 ----------
+function setLead(on) {                       // 수업을 연 기기에서만
+  S.lead = !!on; LS.set('lead', S.lead);
+  const m = { t: 'lead', on: S.lead }; Net.toStudents(m); Net.fan(m);
+  if (S.lead && !S.lastView) sendView();
+  updateLead();
+}
+function updateLead() {
+  const b = $('#leadBtn'); if (!b) return;
+  b.hidden = !(S.connected && isTeacher() && (S.role === 't' || S.leadKnown));
+  b.classList.toggle('on', S.lead); b.textContent = `학생도 같이 넘기기 ${S.lead ? '켜짐' : '꺼짐'}`;
+}
+let leadT = 0, leadLate = false;
+// 학생: 선생님이 '다른 쪽으로 갔을 때' 한 번만 따라가요 (같은 쪽에 머무는 동안은 학생이 마음대로 넘겨 볼 수 있어요).
+// 쓰거나 만지는 중이면 손을 뗀 뒤 잠깐 기다려요
+function leadStudent() {
+  clearTimeout(leadT);
+  const m = S.peerView; if (S.role !== 's' || !S.lead || !S.connected || S.hwMode || !m || (m.nb !== 't' && m.nb !== 's')) { leadLate = false; return; }
+  const key = m.nb + ':' + m.p; if (key === S.leadKey) { leadLate = false; return; }
+  const busy = performance.now() - S.inputAt < 2500 || $('#dlg').open || document.activeElement?.tagName === 'INPUT'
+    || S.boards.some((b) => b.active || b.erase || b.lasso || b.drag || b.pan || b.gesture || b.sel);
+  if (busy || !S.doc.nb[m.nb].pages.some((p) => p.id === m.p)) { leadLate = leadLate || busy; leadT = setTimeout(leadStudent, 300); return; }
+  S.leadKey = key;
+  following(() => {
+    let b = S.boards.find((x) => x.nb === m.nb), moved = !b;
+    if (!b) { S.showNb = m.nb; buildBoards(); renderToolOptions(); b = S.boards.find((x) => x.nb === m.nb); if (!b) return; }
+    const i = b.lay.findIndex((l) => l.p.id === m.p);
+    if (i !== b.currentIndex()) { b.goPage(i); moved = true; }
+    // f: 따라간 것이라 이 학생의 다른 기기에 다시 알리지 않아도 돼요 (그 기기도 직접 따라가요)
+    if (moved) { Net.send({ t: 'view', nb: m.nb, p: m.p, i, f: 1 }, true); if (leadLate) toast(`선생님이 보는 ${nbName(m.nb)} ${i + 1}쪽으로 왔어요`, 1800); }
+  });
+  leadLate = false;
+}
 // 지금 쓰고 있는 획이 화면 밖이면 그쪽으로 옮김
 function followLive(m) {
   if (!m.a || !m.a.length || !canFollow()) return;
@@ -1436,7 +1471,16 @@ function renderToolOptions() {
   $('#colors').innerHTML = colors; $('#colors').hidden = !colors;
   $('#sizes').innerHTML = sizes; $('#sizes').hidden = !sizes;
 }
+// 선생님도 처음부터 나란히 보게 바뀌어서, 예전에 저장된 선생님 값은 한 번 무시해요
+const splitKey = (role) => role === 't' ? 'split2.t' : 'split.' + role;
 function bindToolbar() {
+  if (S.role !== 's' && !$('#leadBtn')) {
+    $('#followBtn').insertAdjacentHTML('beforebegin', '<button id="leadBtn" class="chip" hidden title="켜 두면 내가 다른 노트·쪽으로 갈 때 학생 화면도 따라와요"></button>');
+    $('#leadBtn').onclick = () => {
+      if (S.role === 'v') Net.send({ t: 'lead', on: !S.lead }, true); else setLead(!S.lead);
+      toast(S.lead === (S.role === 'v') ? '이제 학생이 자유롭게 넘겨 볼 수 있어요' : '이제 내가 넘기면 학생 화면도 따라와요', 2200);
+    };
+  }
   if (S.role !== 's' && !$('#tools [data-tool="hard"]')) $('#tools [data-tool="laser"]').insertAdjacentHTML('afterend', '<button class="tool" data-tool="hard" title="어려움 체크 (학생에게는 안 보여요)"><svg viewBox="0 0 24 24"><rect x="3.5" y="3.5" width="17" height="17" rx="4"/><path d="M8 12.5l3 3 5.5-7"/></svg></button>');
   $$('#tools .tool[data-tool]').forEach((b) => b.addEventListener('click', () => setTool(b.dataset.tool)));
   $('#swapBtn').addEventListener('click', swapTool);
@@ -1473,7 +1517,7 @@ function bindToolbar() {
     if (S.split) { S.active = S.boards.find((b) => b.nb === nb); renderTabs(); updatePageBar(); renderToolOptions(); return; }
     if (S.showNb !== nb) { S.showNb = nb; buildBoards(); renderToolOptions(); }
   });
-  $('#splitBtn').onclick = () => { S.split = !S.split; LS.set('split.' + S.role, S.split); if (!S.split && S.active) S.showNb = S.active.nb; buildBoards(); };
+  $('#splitBtn').onclick = () => { S.split = !S.split; LS.set(splitKey(S.role), S.split); if (!S.split && S.active) S.showNb = S.active.nb; buildBoards(); };
   $('#prevPage').onclick = () => S.active && S.active.goPage(S.active.currentIndex() - 1);
   $('#nextPage').onclick = () => S.active && S.active.goPage(S.active.currentIndex() + 1);
   $('#addPage').onclick = (e) => addPagePop(e.currentTarget);
@@ -2068,6 +2112,7 @@ function helpDialog() {
     <p><b>학생 기기 둘</b> PC와 태블릿에서 같은 이름으로 들어와요. 나중에 들어온 기기는 필기용이라 카메라·마이크·소리가 꺼져 있어요. 버튼을 누르면 켜져요.</p>
     <p><b>여러 학생</b> 같은 수업 코드로 함께 들어올 수 있어요. 학생 노트 한 권을 같이 써요. 작은 영상을 누르면 크게 보여요.</p>
     <p><b>따라보기</b> 쓰지 않는 기기는 쓰는 기기의 쪽을 따라가요. 그 기기에서 쓰기 시작하면 꺼져요.</p>
+    <p><b>학생도 같이 넘기기</b> 켜 두면 선생님이 다른 노트나 쪽으로 갈 때 학생 화면도 따라가요. 학생이 쓰는 중이면 다 쓸 때까지 기다려요. 학생이 혼자 풀 때는 선생님이 위쪽 버튼으로 꺼요.</p>
     <p><b>숙제</b> 선생님이 교재를 학생 노트에 넣고, 위쪽 숙제 버튼의 '새로 내기'에서 정답을 적어요. 학생은 수업이 없을 때 첫 화면의 '숙제 하기'로 들어와 풀고 제출해요. 다음에 선생님과 이어질 때 풀이와 답이 넘어와요.</p>
     ${S.role === 's' ? '' : '<p><b>어려움 체크</b> 네모 체크 도구를 고르고 문제 옆을 누르면 학생이 어려워한 정도를 적어 둘 수 있어요. 누를 때마다 조금(✓) → 어려움(✓✓) → 많이(✓✓✓) → 지움이에요. \'모아 보기\'를 누르면 어려워한 문제만 골라 볼 수 있어요. 학생 화면과 PDF에는 안 나와요.</p>'}
     <p><b>교재</b> 위쪽 교재 버튼에서 고르면 지금 쪽 뒤에 들어가고 상대에게도 보여요.</p>
@@ -2711,6 +2756,7 @@ const Net = {
     this.vsend(c, { t: 'hello', role: 't', name: S.name, student: S.peerName, write: 1 });
     this.vsend(c, { t: 'state', doc: S.doc, ack: this.ackFor(c) });
     this.sendAssets(c, has);
+    this.vsend(c, { t: 'lead', on: S.lead });
     if (S.lastView) this.vsend(c, S.lastView);
     if (S.askOn) this.vsend(c, { t: 'ask', on: true, who: S.askWho });
     if (S.peerView && S.connected) this.vsend(c, { ...S.peerView, who: 's' });
@@ -2729,7 +2775,7 @@ const Net = {
   },
   viewerMessage(c, m) {
     if (m.t === 'bye') this.dropped(c);
-    else if (['need', 'stateUp', 'asset', 'op', 'live', 'liveEnd', 'laser', 'view', 'ask'].includes(m.t)) onMessage(m, c);
+    else if (['need', 'stateUp', 'asset', 'op', 'live', 'liveEnd', 'laser', 'view', 'ask', 'lead'].includes(m.t)) onMessage(m, c);
   },
   // 선생님 쪽 연결 하나(학생 기기나 보조 화면)에 차례대로 보냄
   vsend(c, obj) { if (c && c.open) this.many([c], obj); },
@@ -2810,6 +2856,7 @@ const Net = {
     this.vsend(c, { t: 'state', doc: S.doc, ack: this.ackFor(c) });
     this.sendAssets(c, new Set((c._hello && c._hello.has) || []));
     this.vsend(c, { t: 'media', mic: V.micOn, cam: V.camOn });
+    this.vsend(c, { t: 'lead', on: S.lead });
     if (S.lastView) this.vsend(c, S.lastView); else sendView();
     this.syncStuds();
     const mates = this.mates(c);
@@ -3065,11 +3112,16 @@ function onMessage(m, c = null) {
         c._view = S.peerView = { ...v, name: c._name };
         updateFollow();
         Net.fan({ ...S.peerView, who: 's' });
-        Net.many(Net.mates(c), { ...v, own: 1 });
+        if (!m.f) Net.many(Net.mates(c), { ...v, own: 1 });
         break;
       }
       if (m.own) { S.own = true; S.vViews.t = m; followView(m, true); break; }
-      S.peerView = m; updateFollow();
+      S.peerView = m; updateFollow(); leadStudent();
+      break;
+    case 'lead':
+      if (S.role === 't') { if (c && c._viewer) setLead(m.on); break; }   // 학생은 바꿀 수 없어요
+      if (S.role === 's' && m.on && !S.lead && S.leadKnown) S.leadKey = '';   // 수업 중에 켜면 지금 쪽으로 바로
+      S.lead = !!m.on; S.leadKnown = true; updateLead(); leadStudent();
       break;
     case 'peer':
       if (S.role !== 'v') break;
@@ -3223,14 +3275,15 @@ async function enter(role, room) {
   S.fresh = !saved && !useTwin;
   if (role !== 't' && saved) { Net.log = Array.isArray(saved.log) ? saved.log : []; Net.seq = Net.base = saved.seq || 0; }
   S.showNb = role === 's' ? 's' : 't';
-  // 나란히 보기: 이 기기에서 마지막에 고른 대로. 처음이면 학생·보조 화면은 태블릿·PC에서 켜진 채로 (휴대폰은 좁아서 끈 채로)
-  S.split = LS.get('split.' + role, null) ?? (role === 't' ? innerWidth >= 1200 : Math.min(innerWidth, innerHeight) >= 560);
+  // 나란히 보기: 이 기기에서 마지막에 고른 대로. 처음이면 태블릿·PC에서는 켜진 채로 (휴대폰은 좁아서 꺼 둬요)
+  S.split = LS.get(splitKey(role), null) ?? Math.min(innerWidth, innerHeight) >= 560;
   if (S.hwMode) { S.split = false; document.body.classList.add('hw-mode'); }
+  if (role === 't') S.lead = LS.get('lead', true) !== false;
   ensureHw(); bindToolbar(); bindVideo(); bindKeys(); updateAsk();
   buildBoards(); updateUndo();
   // 보조 화면이 PC면 마우스로 끌다 잘못 써지지 않게 '이동'부터 시작해요
   setTool(role === 'v' && CAM_LIST ? 'hand' : 'pen');
-  for (const ev of ['pointerdown', 'wheel', 'keydown']) addEventListener(ev, () => { S.inputAt = performance.now(); }, { capture: true, passive: true });
+  for (const ev of ['pointerdown', 'pointerup', 'pointercancel', 'wheel', 'keydown']) addEventListener(ev, () => { S.inputAt = performance.now(); }, { capture: true, passive: true });
   requestAnimationFrame(loop);
   if (S.hwMode) { hwToggle(true); requestAnimationFrame(() => hwGo()); } else renderHw();
   if (role === 'v') {
