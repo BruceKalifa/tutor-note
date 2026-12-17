@@ -488,6 +488,9 @@ class Board {
   layOf(pid) { return this.lay.find((l) => l.p.id === pid); }
   local(w, pid) { const l = this.layOf(pid); return l ? { x: w.x, y: w.y - l.y } : null; }
   currentIndex() {
+    // 가로 PDF·사진처럼 낮은 쪽은 한 화면에 여러 장 보여요. 이때는 다 보이는 첫 쪽이 지금 쪽이에요 (가운데로 재면 쪽을 건너뛰어요)
+    const full = this.lay.findIndex((l) => l.y >= this.cam.y && l.y + l.p.h <= this.cam.y + this.H / this.cam.z);
+    if (full >= 0) return full;
     const cy = this.cam.y + this.H / this.cam.z / 2;
     let best = 0;
     this.lay.forEach((l, i) => { if (cy >= l.y - C.PAGE_GAP) best = i; });
@@ -1029,6 +1032,8 @@ function buildBoards() {
   const splitChanged = S.lastSplit !== S.split; S.lastSplit = S.split;
   S.boards.forEach((b) => { host.appendChild(b.el); b.setLabel(); if (splitChanged) b.fitted = false; });
   if (!S.boards.includes(S.active)) S.active = S.boards.find((b) => b.nb === S.showNb) || S.boards[0];
+  // 새로 만든 보드는 크기를 바로 재 둬요. 늦게 재면 방금 이동한 쪽이 첫 쪽으로 되돌아가요
+  for (const b of S.boards) if (!b.fitted) b.resize();
   for (const b of S.boards) S.badge[b.nb] = false;
   clearSel();
   renderTabs(); updatePageBar(); sendView();
@@ -1727,10 +1732,10 @@ const V = {
     if (dev.deviceId === this.camId()) { LS.set('cam', { id: dev.deviceId, label: dev.label }); return; }
     this.picking = true;
     try {
-      const old = this.camTrack, had = !!old;
+      const old = this.camTrack, had = !!old && old.readyState === 'live';
       // 새 카메라가 켜진 다음에 예전 카메라를 꺼서, 실패해도 보던 화면이 그대로 남아요
       const s = await navigator.mediaDevices.getUserMedia({ video: { deviceId: { exact: dev.deviceId }, width: { ideal: 640 }, height: { ideal: 480 }, frameRate: { ideal: 24 } } });
-      this.camTrack = s.getVideoTracks()[0];
+      this.camTrack = this.watchTrack(s.getVideoTracks()[0]);
       if (had) this.camTrack.enabled = this.camOn; else this.camOn = true;   // 카메라를 꺼 둔 중이면 꺼진 채로
       this.facing = this.camTrack.getSettings().facingMode === 'environment' ? 'environment' : 'user';
       if (!this.sharing) { await this.replaceVideo(this.camTrack); $('#localV').classList.toggle('back', this.facing === 'environment'); }
@@ -1757,23 +1762,45 @@ const V = {
         );
       } catch {
         try { st = await navigator.mediaDevices.getUserMedia({ audio: true }); toast('카메라를 쓸 수 없어 소리만 연결해요'); }
-        catch { toast('카메라·마이크 권한이 없어요. 주소창 옆 권한 설정에서 허용해 주세요', 5000); }
+        catch (err) {
+          // 마이크가 없거나 안 열리는 PC에서는 영상만이라도 연결
+          if (err && err.name !== 'NotAllowedError') st = await this.openCam({ facingMode: 'user', width: { ideal: 640 }, height: { ideal: 480 }, frameRate: { ideal: 24 } }).catch(() => null);
+          toast(st ? '마이크를 쓸 수 없어 영상만 연결해요. 마이크를 확인하고 [마이크 꺼짐]을 눌러 주세요' : '카메라·마이크 권한이 없어요. 주소창 옆 권한 설정에서 허용해 주세요', 5000);
+        }
       }
     }
     this.stream = st || new MediaStream();
-    this.camTrack = this.stream.getVideoTracks()[0] || null;
-    this.micTrack = this.stream.getAudioTracks()[0] || null;
+    this.camTrack = this.watchTrack(this.stream.getVideoTracks()[0] || null);
+    this.micTrack = this.watchTrack(this.stream.getAudioTracks()[0] || null);
     if (!this.camTrack) { this.camOn = false; this.stream.addTrack(this.dummyVideo()); }
     if (!this.micTrack) { this.micOn = false; const a = this.dummyAudio(); if (a) this.stream.addTrack(a); }
     $('#localV').srcObject = this.stream;
     this.ui();
     return this.stream;
   },
+  // 쓰던 카메라·마이크가 도중에 빠지면(선 빠짐, 가상 카메라 꺼짐, 전화 등) 알려 주고, 버튼으로 다시 켤 수 있게 해요
+  // (앱이 직접 끈 트랙은 ended를 알리지 않아요)
+  watchTrack(t) {
+    if (t) t.addEventListener('ended', async () => {
+      if (t === this.camTrack) {
+        this.camOn = false;
+        if (!this.sharing) await this.replaceVideo(this.dummyVideo());
+        toast('카메라가 끊겼어요. 카메라를 확인하고 [카메라 꺼짐]을 눌러 다시 켜 주세요', 6000);
+      } else if (t === this.micTrack) {
+        this.micOn = false;
+        toast('마이크가 끊겼어요. 마이크를 확인하고 [마이크 꺼짐]을 눌러 다시 켜 주세요', 6000);
+      } else return;
+      this.ui(); Net.send({ t: 'media', mic: this.micOn, cam: this.camOn }, true);
+    });
+    return t;
+  },
   dummyVideo() {
     if (this.dummyV && this.dummyV.readyState === 'live') return this.dummyV;
     const cv = document.createElement('canvas'); cv.width = 160; cv.height = 120;
-    const c = cv.getContext('2d'); c.fillStyle = '#dfe9ee'; c.fillRect(0, 0, 160, 120);
+    const c = cv.getContext('2d'); const fill = () => { c.fillStyle = '#dfe9ee'; c.fillRect(0, 0, 160, 120); }; fill();
     const t = cv.captureStream ? cv.captureStream(1).getVideoTracks()[0] : null;
+    // 그림이 한 장도 안 가면 상대 화면이 재생을 시작하지 못하고 검게 멈춰 있어서, 계속 다시 칠해 보내요
+    if (t) setInterval(fill, 1000);
     this.dummyV = t; return t;
   },
   dummyAudio() {
@@ -1795,10 +1822,10 @@ const V = {
     $('#localV').srcObject = this.stream;
   },
   async toggleMic() {
-    if (!this.micTrack) {
+    if (!this.micTrack || this.micTrack.readyState === 'ended') {
       try {
         const s = await navigator.mediaDevices.getUserMedia({ audio: { echoCancellation: true, noiseSuppression: true } });
-        this.micTrack = s.getAudioTracks()[0];
+        this.micTrack = this.watchTrack(s.getAudioTracks()[0]);
         const sd = this.sender('audio'); if (sd) await sd.replaceTrack(this.micTrack).catch(() => {});
         const o = this.stream.getAudioTracks()[0]; if (o) this.stream.removeTrack(o);
         this.stream.addTrack(this.micTrack); this.micOn = true;
@@ -1810,7 +1837,7 @@ const V = {
     if (!this.camTrack || this.camTrack.readyState === 'ended') {
       try {
         const s = await this.openCam({ facingMode: this.facing, width: { ideal: 640 }, height: { ideal: 480 } });
-        this.camTrack = s.getVideoTracks()[0];
+        this.camTrack = this.watchTrack(s.getVideoTracks()[0]);
         if (!this.sharing) await this.replaceVideo(this.camTrack);
         this.camOn = true;
       } catch { return toast('카메라 권한이 없어요'); }
@@ -1831,7 +1858,7 @@ const V = {
       return this.ui();
     }
     if (old && old.readyState !== 'ended') old.stop();
-    this.camTrack = s.getVideoTracks()[0]; this.facing = facing; this.camOn = true;
+    this.camTrack = this.watchTrack(s.getVideoTracks()[0]); this.facing = facing; this.camOn = true;
     if (!this.sharing) await this.replaceVideo(this.camTrack);
     $('#localV').classList.toggle('back', facing === 'environment');
     toast(facing === 'environment' ? '뒤 카메라: 공책이나 문제지를 비춰 보여줄 수 있어요' : '앞 카메라');
@@ -1930,9 +1957,10 @@ const FAN = new Set(['op', 'live', 'liveEnd', 'laser', 'view', 'asset']);
 const Net = {
   peer: null, conn: null, call: null, q: [], closed: false, stopped: false,
   log: [], seq: 0,                       // 학생: 아직 확인 못 받은 필기
+  base: 0,                               // 학생: 이 기기에 저장돼 있던 마지막 번호
   cands: new Map(), admitQ: [], admitting: null, // 선생님: 들여보낼지 묻는 중인 연결
   viewers: new Set(),                    // 선생님: PC 보조 화면 연결들
-  hb: 0, wd: 0, retryT: 0, openT: 0, lastReconnect: 0,
+  hb: 0, wd: 0, retryT: 0, openT: 0, lastReconnect: 0, calling: false, callAt: 0,
   opts() {
     const ice = (CFG.iceServers || []).slice();
     const turn = LS.get('turn', null);
@@ -1941,7 +1969,10 @@ const Net = {
     return { host: sig.host, port: sig.port, path: sig.path || '/', secure: sig.secure !== false, key: sig.key || 'peerjs', debug: 1, config: { iceServers: ice, sdpSemantics: 'unified-plan' } };
   },
   hostId() { return CFG.prefix + S.room + '-t'; },
-  status(text, cls) { $('#connText').textContent = text; $('#connDot').className = cls || ''; $('#connText').title = text; },
+  status(text, cls) { $('#connText').textContent = text; $('#connDot').className = cls || ''; $('#connText').title = text;
+    // 휴대폰에서는 위쪽 글자가 안 보여서(점만 보임), 학생에게는 영상 칸에도 상태를 보여 줘요
+    if (S.role === 's' && !S.connected) $('#remoteEmpty').textContent = text;
+  },
   liveConn() { return this.conn && this.conn.open ? this.conn : null; },
   start() {
     clearInterval(this.wd); this.wd = setInterval(() => this.watch(), 5000);
@@ -1986,14 +2017,18 @@ const Net = {
     const p = this.peer;
     if (!p || p.destroyed) { this.peer = null; this.makePeer(); return; }
     if (p.disconnected) this.reconnectSoon();
+    // 필기는 이어졌는데 영상 통화가 빠져 있으면(연결 서버가 잠깐 끊긴 사이 등) 학생 쪽에서 다시 걸어요
+    else if (S.role === 's' && S.connected && (!this.call || (!this.call.open && Date.now() - this.callAt > 20000))) this.startCall();
   },
   onError(err, p) {
     if (this.peer !== p) return;
     const t = err && err.type;
     if (t === 'peer-unavailable') {
+      if (S.role === 't') return;   // 막 나간 학생·보조 화면에 보내려던 것. 선생님 화면의 상태 글은 그대로 둬요
       if (this.conn && !this.conn.open) { const c = this.conn; this.conn = null; try { c.close(); } catch {} }
       this.status('선생님이 아직 수업방을 열지 않았어요. 기다리는 중', 'wait'); this.retry(3000);
     } else if (t === 'unavailable-id') {
+      this.peer = null;   // 먼저 비워 둬야 아래 안내가 '다시 연결하는 중'으로 바로 덮이지 않아요 (새 접속은 watch가 5초마다 시도)
       this.status('이 수업 코드가 다른 창이나 기기에서 열려 있어요. 그쪽을 닫거나, PC라면 보조 화면으로 들어와 주세요', 'bad');
       try { p.destroy(); } catch {}
     } else if (['network', 'socket-error', 'socket-closed', 'server-error', 'disconnected'].includes(t)) {
@@ -2019,9 +2054,9 @@ const Net = {
     clearTimeout(this.openT);
     this.openT = setTimeout(() => {
       if (!c.open && this.conn === c) {
-        this.status('연결이 오래 걸려요. 막힌 와이파이라면 TURN 설정이 필요할 수 있어요', 'bad');
+        this.status('연결이 안 돼요. 와이파이를 끄고 휴대폰 데이터로 (또는 반대로) 바꿔 보세요', 'bad');
         this.conn = null; try { c.close(); } catch {}
-        this.retry(1000);
+        this.retry(5000);   // 안내를 읽을 시간을 두고 다시 시도
       }
     }, 20000);
   },
@@ -2281,14 +2316,14 @@ const Net = {
     Promise.resolve(V.ready).then(() => { if (this.call === call) call.answer(V.stream); });
   },
   async startCall() {
-    if (S.role !== 's') return;
-    await V.ready;
+    if (S.role !== 's' || this.calling) return;
+    this.calling = true; await V.ready; this.calling = false;
     if (!S.connected || !this.peer || this.peer.disconnected || this.peer.destroyed) return;
     if (this.call) { const old = this.call; this.call = null; try { old.close(); } catch {} }
     let call = null;
     try { call = this.peer.call(this.hostId(), V.stream); } catch (err) { console.warn(err); }
     if (!call) return;
-    this.call = call; this.setupCall(call);
+    this.call = call; this.callAt = Date.now(); this.setupCall(call);
   },
   setupCall(call) {
     call.on('stream', (st) => { if (this.call === call) V.setRemote(st); });
@@ -2373,6 +2408,11 @@ function onMessage(m) {
       if (S.role !== 's' || !C.validDoc(m.doc)) break;
       S.doc = m.doc;
       if (!S.doc.acks) S.doc.acks = {};
+      // 이 기기에 저장이 덜 된 채 다시 들어왔으면 번호가 선생님 기록보다 뒤처져요. 그대로 두면 새 필기가
+      // 이미 받은 것으로 여겨져 버려지니까, 다시 들어온 뒤 쓴 필기의 번호를 선생님 기록 뒤로 밀어요
+      const gap = (m.ack || 0) - Net.base;
+      if (gap > 0) { for (const e of Net.log) if (e.q > Net.base) e.q += gap; Net.seq += gap; }
+      Net.base = Infinity;
       Net.prune(m.ack || 0);
       // 선생님이 아직 못 받은 내 필기를 다시 적용하고 보내기
       for (const e of Net.log) { if (e.t === 'op') C.applyOp(S.doc, e.nb, e.op); Net.raw(e); }
@@ -2556,7 +2596,7 @@ async function enter(role, room) {
   S.doc = saved && C.validDoc(saved.doc) ? saved.doc : C.newDoc();
   if (!S.doc.acks) S.doc.acks = {};
   S.fresh = !saved;
-  if (role === 's' && saved) { Net.log = Array.isArray(saved.log) ? saved.log : []; Net.seq = saved.seq || 0; }
+  if (role === 's' && saved) { Net.log = Array.isArray(saved.log) ? saved.log : []; Net.seq = Net.base = saved.seq || 0; }
   S.showNb = role === 's' ? 's' : 't';
   S.split = (role === 't' && innerWidth >= 1200) || (role === 'v' && innerWidth >= 700);
   bindToolbar(); bindVideo(); bindKeys(); updateAsk();
