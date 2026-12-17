@@ -292,6 +292,11 @@ function invalidate(op) {
 }
 // 이 연산이 바꾸는 자리(쪽마다 네모 하나). 쪽 추가처럼 전체가 바뀌는 연산이면 false
 function opAreas(nb, op, out) {
+  if (C.teacherOnly(op)) {
+    const id = (op.m || op).id, at = [op.m, (S.doc.hard || []).find((x) => x.id === id)];
+    for (const m of at) if (m) { const b = { x0: m.x - 60, y0: m.y - 40, x1: m.x + 60, y1: m.y + 40 }, o = out.get(m.p); out.set(m.p, o ? { x0: Math.min(o.x0, b.x0), y0: Math.min(o.y0, b.y0), x1: Math.max(o.x1, b.x1), y1: Math.max(o.y1, b.y1) } : b); }
+    return true;
+  }
   if (String(op.k).startsWith('hw')) return true;   // 숙제는 노트 그림과 상관없어요
   if (op.k === 'batch') return op.ops.every((o) => opAreas(nb, o, out));
   let list;
@@ -327,6 +332,7 @@ function applyAny(nb, op, remote) {
     if (!S.boards.some((b) => b.nb === nb)) { S.badge[nb] = true; renderTabs(); }
   }
   if (String(op.k).startsWith('hw')) hwChanged(op, remote);
+  if (C.teacherOnly(op) && S.tool === 'hard') renderToolOptions();
   scheduleSave();
   updatePageBar();
 }
@@ -457,6 +463,46 @@ function drawLiveStroke(ctx, s, extra) {
   }
   const pts = extra && extra.length ? s.pts.concat(extra) : s.pts;
   fillStroke(ctx, s, outlinePath(getStroke(pts, strokeOpts(s, false))));
+}
+// ---------- 어려움 체크 (선생님만) ----------
+const HARD = { 1: ['조금 어려움', '#b07a00'], 2: ['어려움', '#d9600a'], 3: ['많이 어려움', '#c9252b'] };
+// 체크 개수가 곧 정도예요 (색을 구별하기 어려워도 알 수 있게). 학생 기기에는 이 자료가 아예 없어요
+function drawHard(c, nb, pg) {
+  if (S.role === 's') return;
+  for (const m of S.doc.hard || []) {
+    if (m.nb !== nb || m.p !== pg.id) continue;
+    const w = 20 + m.lv * 18, x = m.x - w / 2, y = m.y - 18;
+    c.save();
+    c.beginPath(); c.roundRect ? c.roundRect(x, y, w, 36, 10) : c.rect(x, y, w, 36);
+    c.fillStyle = 'rgba(255,255,255,0.94)'; c.fill();
+    c.strokeStyle = HARD[m.lv][1]; c.lineWidth = 2.4; c.stroke();
+    c.lineWidth = 4; c.lineCap = c.lineJoin = 'round'; c.beginPath();
+    for (let i = 0; i < m.lv; i++) { const a = x + 13 + i * 18; c.moveTo(a, m.y + 1); c.lineTo(a + 5, m.y + 7); c.lineTo(a + 13, m.y - 8); }
+    c.stroke(); c.restore();
+  }
+}
+// 한 번씩 누를 때마다 조금 → 어려움 → 많이 → 지움
+function tapHard(b, pid, x, y) {
+  const old = C.hardAt(S.doc, b.nb, pid, x, y, Math.max(34, 22 / b.cam.z));
+  if (!old) {
+    const m = { id: C.uid(), p: pid, x: C.round2(Math.min(C.PAGE_W - 30, Math.max(30, x))), y: C.round2(Math.max(22, y)), lv: 1, at: Date.now() };
+    doOp(b.nb, { k: 'lvSet', m }, { k: 'lvDel', id: m.id, m });
+  } else if (old.lv < 3) doOp(b.nb, { k: 'lvSet', m: { ...old, lv: old.lv + 1 } }, { k: 'lvSet', m: { ...old } });
+  else doOp(b.nb, { k: 'lvDel', id: old.id }, { k: 'lvSet', m: { ...old } });
+  toast(old && old.lv === 3 ? '체크를 지웠어요' : HARD[old ? old.lv + 1 : 1][0], 900);
+}
+function hardPop(anchor) {
+  const list = C.hardList(S.doc).sort((a, b) => b.lv - a.lv);
+  openPop(anchor, `<div class="menu hard-list"><p>학생이 어려워한 문제 (학생에게는 안 보여요)</p>${list.map((m) => `<button data-id="${esc(m.id)}"><b style="color:${HARD[m.lv][1]}">${'✓'.repeat(m.lv)}</b> ${esc(nbName(m.nb))} ${m.i + 1}쪽 · ${HARD[m.lv][0]}${m.at ? ` <small>${new Date(m.at).getMonth() + 1}/${new Date(m.at).getDate()}</small>` : ''}</button>`).join('') || '<p>아직 체크한 문제가 없어요.</p>'}</div>`, (pop) => {
+    pop.onclick = (e) => {
+      const id = e.target.closest('[data-id]')?.dataset.id, m = id && C.hardList(S.doc).find((x) => x.id === id); if (!m) return;
+      closePop();
+      let b = S.boards.find((x) => x.nb === m.nb);
+      if (!b) { S.showNb = m.nb; buildBoards(); b = S.boards.find((x) => x.nb === m.nb); }
+      const l = b && b.layOf(m.p); if (!l) return;
+      S.active = b; b.cam.y = l.y + m.y - b.H / b.cam.z / 3; b.camChanged(); renderTabs();
+    };
+  });
 }
 // 페이지 배경과 내용 그리기. ctx는 페이지 좌표계로 변환된 상태. z는 화면 배율
 function drawPage(ctx, nb, pg, z, hideIds, area) {
@@ -641,6 +687,7 @@ class Board {
       c.strokeStyle = '#d3e0e7'; c.lineWidth = 1 / z; c.strokeRect(0, 0, l.p.w, l.p.h);
       c.save(); c.beginPath(); c.rect(0, 0, l.p.w, l.p.h); c.clip();
       drawPage(c, this.nb, l.p, z, hide, { x0: this.cam.x, y0: top - l.y, x1: this.cam.x + this.W / z, y1: bot - l.y });
+      drawHard(c, this.nb, l.p);
       c.restore();
     }
     this.areas = []; this.shown = null;
@@ -664,6 +711,7 @@ class Board {
       c.setTransform(1, 0, 0, 1, 0, 0); c.beginPath(); c.rect(d.x0, d.y0, d.x1 - d.x0, d.y1 - d.y0); c.clip();
       c.setTransform(k, 0, 0, k, ox, oy); c.beginPath(); c.rect(0, 0, l.p.w, l.p.h); c.clip();
       drawPage(c, this.nb, l.p, this.cam.z, hide, { x0: (d.x0 - ox) / k, y0: (d.y0 - oy) / k, x1: (d.x1 - ox) / k, y1: (d.y1 - oy) / k });
+      drawHard(c, this.nb, l.p);
       c.restore();
       this.stale = joinBox(this.stale, d);
     }
@@ -823,7 +871,7 @@ class Board {
     if (S.stylusSeen && (now - S.penHoverAt < 500 || e.width > 60)) return; // 펜을 띄워 둔 채 손바닥이 닿은 경우
     this.touches.set(e.pointerId, pos);
     this.cv.setPointerCapture(e.pointerId);
-    const drawTool = ['pen', 'hl', 'eraser', 'lasso', 'laser'].includes(S.tool);
+    const drawTool = ['pen', 'hl', 'eraser', 'lasso', 'laser', 'hard'].includes(S.tool);
     if (this.touches.size === 1 && !S.opt.stylusOnly && drawTool && !this.gesture) {
       this.startTool(S.tool, e, pos, true);
       this.touchToolStart = now;
@@ -833,6 +881,7 @@ class Board {
     if (this.active && this.active.touch) this.cancelActive();
     if (this.lasso) { this.lasso = null; this.dirty = true; }
     if (this.erase) this.endErase();
+    if (this.toolPtr && this.toolPtr.tool === 'hard') this.toolPtr = null;
     this.startGesture();
   }
   startGesture() {
@@ -855,6 +904,7 @@ class Board {
       if (!S.viewHint) { S.viewHint = true; toast(S.role === 'v' ? (S.connected ? '수업을 연 기기의 화면이 옛 버전이라 아직 여기서 쓸 수 없어요. 그 기기를 새로고침해 주세요' : '수업을 연 기기와 이어지면 여기서도 쓸 수 있어요') : '선생님 노트는 보기만 할 수 있어요. 끌면 화면이 움직이고, 레이저는 쓸 수 있어요', 3500); }
       return this.startPan(e, pos);
     }
+    if (tool === 'hard') { if (l) this.toolPtr = { id: e.pointerId, tool, pid: l.p.id, x: w.x, y: w.y - l.y, sx: pos.sx, sy: pos.sy }; return; }
     if (tool === 'pen' || tool === 'hl') {
       if (!l) return;
       const sim = e.pointerType !== 'pen' || !e.pressure;
@@ -1007,7 +1057,11 @@ class Board {
       }
     }
     if (this.pan && this.pan.id === e.pointerId) { this.pan = null; return; }
-    if (this.toolPtr && this.toolPtr.id === e.pointerId) { this.toolPtr = null; return; }
+    if (this.toolPtr && this.toolPtr.id === e.pointerId) {
+      const t = this.toolPtr, at = this.evPos(e); this.toolPtr = null;
+      if (t.tool === 'hard' && !cancel && Math.hypot(at.sx - t.sx, at.sy - t.sy) < 16) tapHard(this, t.pid, t.x, t.y);
+      return;
+    }
     if (this.active && this.active.ptr === e.pointerId) {
       clearTimeout(this.holdT);
       if (cancel) return this.cancelActive();
@@ -1348,7 +1402,7 @@ function setTool(t) {
   for (const b of S.boards) { b.hover = null; b.dirty = true; }
 }
 // 애플펜슬 두 번 톡 대신: 직전 도구로 바로 바꾸는 버튼 (펜 ↔ 지우개 등)
-const TOOL_NAMES = { pen: '펜', hl: '형광펜', eraser: '지우개', lasso: '올가미', hand: '이동', laser: '레이저' };
+const TOOL_NAMES = { pen: '펜', hl: '형광펜', eraser: '지우개', lasso: '올가미', hand: '이동', laser: '레이저', hard: '어려움' };
 function swapTool() { setTool(S.prevTool && S.prevTool !== S.tool ? S.prevTool : (S.tool === 'pen' ? 'eraser' : 'pen')); }
 function updateSwap() {
   const b = $('#swapBtn'); if (!b) return;
@@ -1376,16 +1430,20 @@ function renderToolOptions() {
     sizes = SIZES.eraser.map((v) => `<button class="sz ${v === S.eraser.size ? 'on' : ''}" data-s="${v}"><i style="width:${6 + v / 2.4}px;height:${6 + v / 2.4}px;background:none;border:1.5px solid var(--ink)"></i></button>`).join('');
   } else if (S.tool === 'lasso') {
     colors = `<span class="tool-tip">필기를 둘러싸서 선택 → 끌어서 이동, 모서리 점으로 크기 조절</span>`;
+  } else if (S.tool === 'hard') {
+    colors = `<button class="chip" id="hardList">모아 보기 ${C.hardList(S.doc).length}</button><span class="tool-tip">문제 옆을 눌러요. 누를 때마다 조금 → 어려움 → 많이 → 지움. 학생에게는 안 보여요</span>`;
   }
   $('#colors').innerHTML = colors; $('#colors').hidden = !colors;
   $('#sizes').innerHTML = sizes; $('#sizes').hidden = !sizes;
 }
 function bindToolbar() {
+  if (S.role !== 's' && !$('#tools [data-tool="hard"]')) $('#tools [data-tool="laser"]').insertAdjacentHTML('afterend', '<button class="tool" data-tool="hard" title="어려움 체크 (학생에게는 안 보여요)"><svg viewBox="0 0 24 24"><rect x="3.5" y="3.5" width="17" height="17" rx="4"/><path d="M8 12.5l3 3 5.5-7"/></svg></button>');
   $$('#tools .tool[data-tool]').forEach((b) => b.addEventListener('click', () => setTool(b.dataset.tool)));
   $('#swapBtn').addEventListener('click', swapTool);
   $('#askBtn').onclick = () => setAsk(!S.askOn);
   $('#askBadge').onclick = () => { if (S.askOn) Net.endAsk(); };
   $('#colors').addEventListener('click', (e) => {
+    if (e.target.id === 'hardList') return hardPop(e.target);
     const c = e.target.closest('[data-c]'), em = e.target.closest('[data-em]');
     const nb = S.active ? S.active.nb : S.showNb;
     if (c) { if (S.tool === 'pen') setPenColor(nb, c.dataset.c); else { S.hl.color = c.dataset.c; LS.set('hl', S.hl); } renderToolOptions(); }
@@ -2011,6 +2069,7 @@ function helpDialog() {
     <p><b>여러 학생</b> 같은 수업 코드로 함께 들어올 수 있어요. 학생 노트 한 권을 같이 써요. 작은 영상을 누르면 크게 보여요.</p>
     <p><b>따라보기</b> 쓰지 않는 기기는 쓰는 기기의 쪽을 따라가요. 그 기기에서 쓰기 시작하면 꺼져요.</p>
     <p><b>숙제</b> 선생님이 교재를 학생 노트에 넣고, 위쪽 숙제 버튼의 '새로 내기'에서 정답을 적어요. 학생은 수업이 없을 때 첫 화면의 '숙제 하기'로 들어와 풀고 제출해요. 다음에 선생님과 이어질 때 풀이와 답이 넘어와요.</p>
+    ${S.role === 's' ? '' : '<p><b>어려움 체크</b> 네모 체크 도구를 고르고 문제 옆을 누르면 학생이 어려워한 정도를 적어 둘 수 있어요. 누를 때마다 조금(✓) → 어려움(✓✓) → 많이(✓✓✓) → 지움이에요. \'모아 보기\'를 누르면 어려워한 문제만 골라 볼 수 있어요. 학생 화면과 PDF에는 안 나와요.</p>'}
     <p><b>교재</b> 위쪽 교재 버튼에서 고르면 지금 쪽 뒤에 들어가고 상대에게도 보여요.</p>
     <p><b>단축키</b> P 펜, H 형광펜, E 지우개, L 올가미, X 직전 도구, Ctrl+Z 취소, PageUp/PageDown 쪽 넘기기</p>
   </div><div class="btns"><button value="x" class="primary">닫기</button></div>`);
@@ -2675,7 +2734,9 @@ const Net = {
   // 선생님 쪽 연결 하나(학생 기기나 보조 화면)에 차례대로 보냄
   vsend(c, obj) { if (c && c.open) this.many([c], obj); },
   many(list, obj) {
-    list = list.filter((c) => c && c.open && c._q); if (!list.length) return;
+    list = list.filter((c) => c && c.open && c._q);
+    if (obj.t === 'op' && C.teacherOnly(obj.op)) list = list.filter((c) => c._viewer);   // 어려움 체크는 선생님 기기끼리만
+    if (!list.length) return;
     // 정답을 감춘 숙제는 학생 기기로 정답을 보내지 않아요
     const safe = obj.t === 'state' ? C.hideKeys(obj.doc) : null, lone = obj.t === 'op' && obj.op.k === 'hwSet' && obj.op.hw.key && !obj.op.hw.show;
     if ((safe && safe !== obj.doc) || lone) {

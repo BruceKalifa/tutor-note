@@ -85,6 +85,7 @@ b{font-weight:650}
 .sz i{display:block;border-radius:50%;background:var(--ink)}
 .sz.on{background:var(--acc-soft)}
 .chip{padding:6px 12px;border-radius:999px;background:var(--soft);border:1px solid var(--line2);font-size:13px;font-weight:600;white-space:nowrap}
+.hard-list{max-height:60vh;overflow:auto}.hard-list p{margin:6px 10px;font-size:13px;color:var(--mut)}.hard-list small{color:var(--mut)}
 .chip.on{background:var(--deep);border-color:var(--deep);color:#fff}
 #followBtn{background:#fff3ee;border-color:#ffd8cb;color:#a2401f}
 #boards{flex:1;display:flex;position:relative;overflow:hidden;background:var(--desk)}

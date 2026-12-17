@@ -101,8 +101,31 @@ export function applyOp(doc, nb, op) {
       if ('h' in op) pg.h = op.h;
       break;
     }
+    case 'lvSet': case 'lvDel': {
+      const m = op.m || op, list = (Array.isArray(doc.hard) ? doc.hard : []).filter((x) => x.id !== m.id);
+      if (op.k === 'lvSet' && typeof m.id === 'string') list.push({ id: m.id, nb, p: m.p, x: +m.x || 0, y: +m.y || 0, lv: Math.min(3, Math.max(1, m.lv | 0)), at: m.at || 0 });
+      doc.hard = list;
+      break;
+    }
     default: if (String(op.k).startsWith('hw')) applyHw(doc, op);
   }
+}
+
+// ---------- 어려움 체크 ----------
+// doc.hard = [{ id, nb, p:쪽 id, x, y, lv:1~3, at }]   lvSet {m}   lvDel {id}
+// 학생이 어려워한 문제를 선생님이 적어 두는 것이라 학생 기기로는 보내지 않아요
+export const teacherOnly = (op) => !!op && (op.k === 'lvSet' || op.k === 'lvDel');
+// 그 자리(쪽 좌표)에 있는 체크. r은 닿은 걸로 볼 거리
+export function hardAt(doc, nb, pid, x, y, r = 34) {
+  let best = null, bd = r;
+  for (const m of doc.hard || []) if (m.nb === nb && m.p === pid) { const d = Math.hypot(m.x - x, m.y - y); if (d <= bd) { bd = d; best = m; } }
+  return best;
+}
+// 남아 있는 쪽의 체크만, 쪽 순서대로 [{...체크, i:쪽 번호}]
+export function hardList(doc) {
+  const out = [];
+  for (const nb of ['t', 's']) doc.nb[nb].pages.forEach((p, i) => out.push(...(doc.hard || []).filter((m) => m.nb === nb && m.p === p.id).sort((a, b) => a.y - b.y).map((m) => ({ ...m, i }))));
+  return out;
 }
 
 // ---------- 숙제 ----------
@@ -129,10 +152,11 @@ function applyHw(doc, op) {
 export function studentOpOk(op) {
   if (!op) return false;
   if (op.k === 'batch') return Array.isArray(op.ops) && op.ops.every(studentOpOk);
-  return !['hwSet', 'hwDel', 'hwMark'].includes(op.k);
+  return !['hwSet', 'hwDel', 'hwMark'].includes(op.k) && !teacherOnly(op);
 }
-// 정답을 아직 안 보여 주기로 한 숙제는 학생에게 정답을 빼고 보냄
+// 정답을 아직 안 보여 주기로 한 숙제의 정답과 어려움 체크는 학생에게 빼고 보냄
 export function hideKeys(doc) {
+  if (doc && doc.hard) { const { hard, ...rest } = doc; doc = rest; }
   if (!doc || !Array.isArray(doc.hw) || !doc.hw.some((h) => h.key && !h.show)) return doc;
   return { ...doc, hw: doc.hw.map((h) => { if (h.show) return h; const { key, ...rest } = h; return rest; }) };
 }
