@@ -251,10 +251,7 @@ body.dlg-open::after{content:"";position:fixed;inset:0;background:rgba(27,42,51,
   .v-ctl button{font-size:11px}
 }
 /* 선생님 보조 화면: 카메라·마이크는 방을 연 기기 것을 써요. 쓰기를 받아 주기 전(view-only)에는 도구를 감춰요 */
-.pen-row{display:flex;align-items:center;gap:8px;margin:10px 0;font-size:14px;color:var(--mut)}
-.pen-row[hidden]{display:none}
-.pen-row input{width:18px;height:18px;accent-color:var(--acc)}
-.role-v{grid-column:1/-1;background:#f6fafb}
+.role-v{background:#f6fafb}
 .role-v b{font-size:14px}
 body.is-v .v-ctl,body.is-v #localV{display:none!important}
 body.view-only #tools .tool-group:not(:last-child),body.view-only #bookBtn,body.view-only #addPage,body.view-only #swapBtn,body.view-only #pasteBtn{display:none!important}

@@ -33,6 +33,19 @@ export function docWeight(doc) {
   return n + ((doc && Array.isArray(doc.hw) && doc.hw.length) || 0);
 }
 
+// 노트에 든 것들의 이름표 (필기·추가한 쪽·숙제). 두 노트에 서로 없는 것이 있는지 볼 때 써요
+export function marks(doc) {
+  const out = new Set();
+  for (const nb of ['t', 's']) for (const p of doc.nb[nb].pages) { out.add('p' + p.id); for (const s of p.strokes) out.add(s.id); }
+  for (const h of Array.isArray(doc.hw) ? doc.hw : []) out.add('h' + h.id);
+  return out;
+}
+// 노트를 고친 수업 표시를 합침. b가 더 나중 것
+export function mergeHist(a, b) {
+  const ok = (x) => (Array.isArray(x) ? x.filter((v) => typeof v === 'string') : []), tail = ok(b), t = new Set(tail);
+  return [...ok(a).filter((x) => !t.has(x)), ...tail].slice(-60);
+}
+
 // 받은 문서가 이 앱 형식인지 가볍게 확인
 export function validDoc(doc) {
   if (!doc || typeof doc !== 'object' || !doc.nb) return false;

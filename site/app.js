@@ -33,7 +33,7 @@ const S = {
   vFollow: true, vViews: {}, vSound: false, vkey: '', askOn: false, askWho: '',
   vWrite: false,                     // 보조 화면: 수업을 연 기기가 쓰기를 받아 주는지
   second: false, own: false,         // 학생: 필기만 하는 둘째 기기인지 / 내 다른 기기가 함께 들어와 있는지
-  wrote: false, inputAt: -1e9, following: false, docAt: 0,
+  wrote: false, inputAt: -1e9, following: false, docAt: 0, openAt: 0, sess: '', baseHist: '',
   connected: false, fresh: false, mats: null,
   dev: LS.get('dev', '') || (() => { const d = C.uid(10); LS.set('dev', d); return d; })(),
   penHoverAt: 0, penBtnAt: 0,
@@ -108,6 +108,7 @@ const DB = {
   },
   get(store, key) { return this.tx(store, 'readonly', (os) => os.get(key)); },
   put(store, key, val) { return this.tx(store, 'readwrite', (os) => os.put(val, key)); },
+  del(store, key) { return this.tx(store, 'readwrite', (os) => os.delete(key)); },
 };
 try { navigator.storage && navigator.storage.persist && navigator.storage.persist().catch(() => {}); } catch {}
 
@@ -318,7 +319,7 @@ function applyAny(nb, op, remote) {
   // 획 하나를 쓸 때마다 화면 전체를 다시 그리면 글씨가 많은 쪽에서 펜이 끊겨요. 바뀐 자리만 다시 그려요
   const areas = new Map();
   let part = opAreas(nb, op, areas);
-  C.applyOp(S.doc, nb, op); S.docAt = Date.now();
+  C.applyOp(S.doc, nb, op); S.docAt = Date.now(); stamp();
   invalidate(op);
   part = part && opAreas(nb, op, areas);
   for (const b of S.boards) if (b.nb === nb) {
@@ -880,6 +881,7 @@ class Board {
     }
     // 두 번째 손가락: 막 시작한 획은 취소하고 확대/이동
     if (this.active && this.active.touch) this.cancelActive();
+    this.pan = null;   // 보기만 하는 노트에서 첫 손가락이 시작한 끌기. 남겨 두면 손을 떼도 '끄는 중'으로 남아요
     if (this.lasso) { this.lasso = null; this.dirty = true; }
     if (this.erase) this.endErase();
     if (this.toolPtr && this.toolPtr.tool === 'hard') this.toolPtr = null;
@@ -1969,16 +1971,57 @@ function importJSON() {
       const data = JSON.parse(await inp.files[0].text());
       if (data.app !== 'yjnote' || !C.validDoc(data.doc)) throw new Error('이 앱의 수업 파일이 아니에요');
       for (const [id, d] of Object.entries(data.assets || {})) addAsset(id, d);
-      data.doc.acks = Object.assign({}, S.doc.acks, data.doc.acks);
-      S.doc = data.doc; S.undo = []; S.redo = []; updateUndo(); clearSel();
-      pathCache.clear(); boxCache.clear();
-      for (const b of S.boards) { b.layout(); b.clampCam(); b.dirtyBase = true; }
-      scheduleSave(); updatePageBar();
-      Net.sendState();
+      data.doc.hist = C.mergeHist(data.doc.hist, S.doc.hist);
+      adoptDoc(data.doc); Net.sendState();
       toast('수업 파일을 불러왔어요');
     } catch (err) { toast('불러오지 못했어요: ' + err.message); }
   };
   inp.click();
+}
+
+// ---------------- 기기를 바꿔 수업을 열 때 노트 맞추기 ----------------
+// 어제는 태블릿으로, 오늘은 PC로 방을 열면 두 기기의 노트가 달라요. doc.hist에는 이 노트를 고친 수업들의 표시가
+// 차례로 들어 있어서, 어느 쪽이 더 이어진 노트인지 알 수 있어요
+function stamp() {
+  if (S.role !== 't' || !S.sess) return;
+  const h = S.doc.hist || (S.doc.hist = []);
+  if (h[h.length - 1] !== S.sess) S.doc.hist = C.mergeHist(h.filter((x) => x !== S.sess), [S.sess]);
+}
+// 방을 연 기기의 노트를 통째로 바꿈
+function adoptDoc(doc) {
+  const acks = Object.assign({}, doc.acks);
+  for (const [k, v] of Object.entries(S.doc.acks || {})) acks[k] = Math.max(acks[k] || 0, v);
+  S.doc = doc; S.doc.acks = acks; S.docAt = Date.now(); S.fresh = false; stamp();
+  S.undo = []; S.redo = []; updateUndo(); clearSel();
+  pathCache.clear(); boxCache.clear();
+  for (const b of S.boards) { b.layout(); b.clampCam(); b.dirtyBase = true; }
+  saveNow(); updatePageBar(); renderHw();
+}
+// 고르지 않은 노트를 이 기기에 따로 남김 (최근 5개)
+async function keepOld(doc, at, from) {
+  if (!C.docWeight(doc)) return;
+  const k = `old:${S.room}:${Date.now()}${C.uid(3)}`;
+  await DB.put('docs', k, { doc: C.clone(doc), at });
+  const list = [{ k, at, from, n: C.marks(doc).size }, ...LS.get('old:' + S.room, [])];
+  for (const x of list.splice(5)) DB.del('docs', x.k);
+  LS.set('old:' + S.room, list);
+}
+const whenText = (t) => (t ? new Date(t).toLocaleString('ko-KR', { month: 'long', day: 'numeric', hour: 'numeric', minute: '2-digit' }) : '날짜 모름');
+const inkCount = (doc) => ['t', 's'].reduce((n, nb) => n + doc.nb[nb].pages.reduce((k, p) => k + p.strokes.length, 0), 0);
+function oldNotesDialog() {
+  const list = LS.get('old:' + S.room, []);
+  dialog(`<h3>바뀌기 전 노트</h3><p>되살리면 지금 노트는 여기에 따로 남겨 둬요. 함께 수업 중인 기기에도 같이 바뀌어요.</p>
+    <div class="btns">${list.map((x, i) => `<button value="${i}">${esc(whenText(x.at))} · ${esc(x.from)} 노트</button>`).join('')}<button value="x" class="primary">닫기</button></div>`, (f, d) => {
+    d.onclose = async () => {
+      d.onclose = null;
+      const x = list[parseInt(d.returnValue, 10)]; if (!x) return;
+      const got = await DB.get('docs', x.k);
+      if (!got || !C.validDoc(got.doc)) return toast('그 노트를 찾지 못했어요');
+      await keepOld(S.doc, S.docAt, '되살리기 전');
+      got.doc.hist = C.mergeHist(got.doc.hist, S.doc.hist);
+      adoptDoc(got.doc); Net.sendState(); toast('그 노트로 되살렸어요');
+    };
+  });
 }
 
 // ---------------- 메뉴 / 대화상자 ----------------
@@ -1987,19 +2030,20 @@ function menuPop(anchor) {
   // 선생님·학생 모두, 내 다른 기기가 함께 들어와 있으면 그 화면을 따라갈지 고를 수 있어요 (보조 화면은 위쪽 버튼)
   const mate = (S.role === 't' && Net.viewers.size) || (S.role === 's' && S.own);
   openPop(anchor, `<div class="menu">
-    ${S.role === 't' ? '<button data-m="invite">학생 초대 링크</button><button data-m="second">보조 화면 연결 (태블릿·PC)</button>' : ''}
+    ${S.role === 't' ? '<button data-m="invite">학생 초대 링크</button><button data-m="second">내 태블릿 연결 (필기용 보조 화면)</button>' : ''}
+    ${S.role === 's' && !S.second ? '<button data-m="pen">내 태블릿 연결 (필기용 보조 화면)</button>' : ''}
     ${mate ? `<button data-m="follow">내 다른 기기 따라보기 ${S.vFollow ? '끄기' : '켜기'}</button>` : ''}
     <button data-m="books">교재 펼치기</button>
     <button data-m="fit">화면에 맞추기</button>
     ${edit ? `<button data-m="bg">이 페이지 배경 바꾸기</button><button data-m="delpage">이 페이지 지우기</button>` : ''}
     <hr><button data-m="png">이 페이지 그림(PNG)으로 저장</button><button data-m="pdf">이 노트 전체 PDF로 저장</button>
-    <button data-m="json">수업 파일 백업(.json)</button>${S.role === 't' ? '<button data-m="load">수업 파일 불러오기</button>' : ''}
+    <button data-m="json">수업 파일 백업(.json)</button>${S.role === 't' ? '<button data-m="load">수업 파일 불러오기</button>' : ''}${S.role === 't' && LS.get('old:' + S.room, []).length ? '<button data-m="old">바뀌기 전 노트</button>' : ''}
     <hr><button data-m="settings">펜·연결 설정</button><button data-m="help">사용법</button><button data-m="leave">수업 나가기</button></div>`, (pop) => {
     pop.onclick = (e) => {
       const m = e.target.dataset.m; if (!m) return;
       closePop();
       ({
-        invite: inviteDialog, second: secondScreenDialog, follow: () => { toggleFollow(); toast(S.vFollow ? '내 다른 기기가 보는 쪽을 따라가요' : '따라보기를 껐어요'); }, books: materialsDialog, fit: () => { b.fit(); b.camChanged(); }, delpage: deletePage,
+        invite: inviteDialog, second: secondScreenDialog, pen: penScreenDialog, old: oldNotesDialog, follow: () => { toggleFollow(); toast(S.vFollow ? '내 다른 기기가 보는 쪽을 따라가요' : '따라보기를 껐어요'); }, books: materialsDialog, fit: () => { b.fit(); b.camChanged(); }, delpage: deletePage,
         bg: () => openPop(anchor, `<div class="menu">${[['blank', '빈 종이'], ['grid', '모눈'], ['lined', '줄'], ['dot', '점']].map(([k, n]) => `<button data-bg="${k}">${n}</button>`).join('')}</div>`, (p2) => { p2.onclick = (ev) => { if (ev.target.dataset.bg) { setBackground(b, ev.target.dataset.bg); closePop(); } }; }),
         png: exportPNG, pdf: exportPDF, json: exportJSON, load: importJSON, settings: settingsDialog, help: helpDialog,
         leave: () => confirmDlg('수업에서 나갈까요?', '노트는 이 기기에 저장돼 있어요. 같은 코드로 다시 들어오면 이어서 쓸 수 있어요.', '나가기', async () => { await saveNow(); Net.close(); location.href = location.pathname; }),
@@ -2051,29 +2095,38 @@ function viewerKey() {
   if (!k) { k = C.uid(12); LS.set('vkey:' + S.room, k); }
   return k;
 }
-async function secondScreenDialog() {
-  const link = studentLink();
-  const full = link ? link + '&view=' + encodeURIComponent(viewerKey()) : '';
-  const how = '선생님의 다른 기기(태블릿이나 PC)에서 열면 두 노트와 학생 영상을 같이 보고, 거기서도 필기할 수 있어요. 카메라와 마이크는 지금 이 기기 것을 써요.';
-  if (!full) {
-    dialog(`<h3>보조 화면</h3><p>${how}</p><p>다른 기기에서 수업 링크를 열고 <b>선생님 보조 화면</b>을 고른 뒤 코드 <b>${esc(S.room)}</b>를 넣어요. 처음 한 번은 이 기기에서 허락해 주면 돼요.</p><div class="btns"><button value="x" class="primary">닫기</button></div>`);
-    return;
-  }
-  dialog(`<h3>보조 화면</h3><p>${how}</p><p><b>이 링크는 선생님 전용이에요.</b> 이 링크로 들어오면 선생님 노트에 쓸 수 있으니 학생에게 보내지 마세요.</p>
-    <div class="linkbox" id="lnk">${esc(full)}</div><div class="qr" id="qrBox"></div>
+// 내 다른 기기로 보낼 링크와 QR
+async function linkDialog(title, html, url, shareTitle) {
+  dialog(`<h3>${title}</h3>${html}<div class="linkbox" id="lnk">${esc(url)}</div><div class="qr" id="qrBox"></div>
     <div class="btns"><button type="button" id="cpBtn" class="primary">링크 복사</button>${navigator.share ? '<button type="button" id="shBtn">보내기</button>' : ''}<button value="x">닫기</button></div>`, (f) => {
     $('#cpBtn', f).onclick = async () => {
-      try { await navigator.clipboard.writeText(full); toast('링크를 복사했어요. 다른 기기로 보내서 열어 주세요'); }
+      try { await navigator.clipboard.writeText(url); toast('링크를 복사했어요. 다른 기기로 보내서 열어 주세요'); }
       catch { const r = document.createRange(); r.selectNodeContents($('#lnk', f)); getSelection().removeAllRanges(); getSelection().addRange(r); toast('길게 눌러 복사해 주세요'); }
     };
     const sh = $('#shBtn', f);
-    if (sh) sh.onclick = () => navigator.share({ title: '화상과외 노트 보조 화면', url: full }).catch(() => {});
+    if (sh) sh.onclick = () => navigator.share({ title: shareTitle, url }).catch(() => {});
   });
+  const box = $('#qrBox');   // 그사이 다른 창으로 바뀌어도 이 창의 QR이 거기 뜨지 않게
   try {
     if (!window.qrcode) await loadScript('vendor/qrcode.js');
-    const q = window.qrcode(0, 'M'); q.addData(full); q.make();
-    const box = $('#qrBox'); if (box) box.innerHTML = q.createImgTag(4, 8);
+    const q = window.qrcode(0, 'M'); q.addData(url); q.make();
+    if (box) box.innerHTML = q.createImgTag(4, 8);
   } catch {}
+}
+const closeBtn = '<div class="btns"><button value="x" class="primary">닫기</button></div>';
+function secondScreenDialog() {
+  const link = studentLink();
+  const how = `<p>이 기기는 그대로 두고, 태블릿에서는 필기만 해요. 카메라와 마이크는 지금 이 기기 것을 써요.</p><p><b>앱으로 열 때</b> 태블릿 앱에서 <b>선생님 보조 화면</b>을 고르고 코드 <b>${esc(S.room)}</b>를 넣어요. 처음 한 번은 이 기기에서 허락해 주세요.</p>`;
+  if (!link) { dialog(`<h3>내 태블릿 연결</h3>${how}${closeBtn}`); return; }
+  linkDialog('내 태블릿 연결', `${how}<p><b>크롬으로 열 때</b> 태블릿 카메라로 아래 QR을 찍어요. <b>선생님 전용 링크</b>라서 학생에게 보내면 안 돼요.</p>`, link + '&view=' + encodeURIComponent(viewerKey()), '화상과외 노트 보조 화면');
+}
+// 학생: PC로 수업을 보고 태블릿으로 필기
+function penScreenDialog() {
+  const link = studentLink();
+  const how = `<p>이 기기는 그대로 두고, 태블릿에서는 필기만 해요. 카메라와 마이크는 지금 이 기기 것을 써요.</p><p><b>앱으로 열 때</b> 태블릿 앱에서 <b>학생 보조 화면</b>을 고르고, 이름은 똑같이 <b>${esc(S.name)}</b>, 코드는 <b>${esc(S.room)}</b>를 넣어요.</p>`;
+  if (!link) { dialog(`<h3>내 태블릿 연결</h3>${how}${closeBtn}`); return; }
+  // 이름은 # 뒤에 넣어서 인터넷 서버로 보내지 않아요
+  linkDialog('내 태블릿 연결', `${how}<p><b>크롬으로 열 때</b> 태블릿 카메라로 아래 QR을 찍어요.</p>`, link + '#pen=' + encodeURIComponent(S.name), '화상과외 노트 필기용');
 }
 async function inviteDialog() {
   const link = studentLink();
@@ -2081,20 +2134,22 @@ async function inviteDialog() {
     dialog(`<h3>학생 초대</h3><p>학생에게 수업 링크와 코드 <b>${esc(S.room)}</b>를 알려 주세요. 앱 안에서는 링크 주소를 알 수 없어서, config.js의 publicUrl에 수업 링크를 넣으면 여기에 바로 떠요.</p><div class="btns"><button value="x" class="primary">닫기</button></div>`);
     return;
   }
-  dialog(`<h3>학생 초대</h3><p>학생이 이 링크를 열고 이름만 넣으면 들어와요. 수업 코드는 <b>${esc(S.room)}</b>예요. 처음 들어오는 학생은 선생님이 한 번 확인하고 들여보내요. 학생이 PC와 태블릿을 함께 쓰려면 두 기기에서 <b>같은 이름</b>으로 들어오면 돼요.</p>
+  dialog(`<h3>학생 초대</h3><p>학생이 이 링크를 열고 이름만 넣으면 들어와요. 수업 코드는 <b>${esc(S.room)}</b>예요. 처음 들어오는 학생은 선생님이 한 번 확인하고 들여보내요. 학생이 PC와 태블릿을 함께 쓰려면 PC로 들어온 뒤 메뉴(⋯)의 <b>내 태블릿 연결</b>을 누르면 돼요.</p>
     <div class="linkbox" id="lnk">${esc(link)}</div><div class="qr" id="qrBox"></div>
-    <div class="btns"><button type="button" id="cpBtn" class="primary">링크 복사</button>${navigator.share ? '<button type="button" id="shBtn">보내기</button>' : ''}<button value="x">닫기</button></div>`, (f) => {
+    <div class="btns"><button type="button" id="cpBtn" class="primary">링크 복사</button>${navigator.share ? '<button type="button" id="shBtn">보내기</button>' : ''}<button type="button" id="myPad">내 태블릿 연결</button><button value="x">닫기</button></div>`, (f) => {
     $('#cpBtn', f).onclick = async () => {
       try { await navigator.clipboard.writeText(link); toast('링크를 복사했어요'); }
       catch { const r = document.createRange(); r.selectNodeContents($('#lnk', f)); getSelection().removeAllRanges(); getSelection().addRange(r); toast('길게 눌러 복사해 주세요'); }
     };
+    $('#myPad', f).onclick = secondScreenDialog;
     const sh = $('#shBtn', f);
     if (sh) sh.onclick = () => navigator.share({ title: '화상과외 노트', text: `수업 코드 ${S.room}`, url: link }).catch(() => {});
   });
+  const box = $('#qrBox');   // 그사이 다른 창으로 바뀌어도 이 창의 QR이 거기 뜨지 않게
   try {
     if (!window.qrcode) await loadScript('vendor/qrcode.js');
     const q = window.qrcode(0, 'M'); q.addData(link); q.make();
-    const box = $('#qrBox'); if (box) box.innerHTML = q.createImgTag(5, 8);
+    if (box) box.innerHTML = q.createImgTag(5, 8);
   } catch {}
 }
 function helpDialog() {
@@ -2108,8 +2163,8 @@ function helpDialog() {
     <p><b>S펜·애플펜슬</b> 펜을 쓰면 손가락은 화면 이동만 해요. S펜 버튼을 누른 채 쓰면 지워져요.</p>
     <p><b>질문하기</b> 학생이 질문하기를 누르면 선생님 노트 위에 보라색으로 쓸 수 있어요. 선생님은 위의 '학생 질문 중 · 끄기'로 끌 수 있어요.</p>
     <p><b>카메라 고르기</b> PC에서는 영상 창의 '전환'을 누르면 카메라 목록이 나와요. 휴대폰·태블릿에서는 앞/뒤 카메라가 바뀌어요.</p>
-    <p><b>선생님 기기 둘</b> 한 기기에서 방을 열고, 메뉴(⋯)의 '보조 화면 연결' 링크를 다른 기기에서 열어요. PC로 방을 열고 태블릿으로 필기해도 되고, 반대로 해도 돼요.</p>
-    <p><b>학생 기기 둘</b> PC와 태블릿에서 같은 이름으로 들어와요. 나중에 들어온 기기는 필기용이라 카메라·마이크·소리가 꺼져 있어요. 버튼을 누르면 켜져요.</p>
+    <p><b>선생님 기기 둘</b> PC에서 '선생님으로 시작'으로 방을 열고, 태블릿에서는 '선생님 보조 화면'으로 들어가 필기해요. PC 메뉴(⋯)의 '내 태블릿 연결'에 QR이 있어요.</p>
+    <p><b>학생 기기 둘</b> PC에서 '학생으로 참여'로 들어오고, 태블릿에서는 '학생 보조 화면'으로 같은 이름을 넣어 들어와요. PC 메뉴(⋯)의 '내 태블릿 연결'에 QR이 있어요. 태블릿은 카메라·마이크·소리가 꺼져 있고, 버튼을 누르면 켜져요.</p>
     <p><b>여러 학생</b> 같은 수업 코드로 함께 들어올 수 있어요. 학생 노트 한 권을 같이 써요. 작은 영상을 누르면 크게 보여요.</p>
     <p><b>따라보기</b> 쓰지 않는 기기는 쓰는 기기의 쪽을 따라가요. 그 기기에서 쓰기 시작하면 꺼져요.</p>
     <p><b>학생도 같이 넘기기</b> 켜 두면 선생님이 다른 노트나 쪽으로 갈 때 학생 화면도 따라가요. 학생이 쓰는 중이면 다 쓸 때까지 기다려요. 학생이 혼자 풀 때는 선생님이 위쪽 버튼으로 꺼요.</p>
@@ -2417,6 +2472,7 @@ const V = {
     Net.fan(Net.focusInfo());
   },
 };
+function foldVideo(on) { $('#video').classList.toggle('fold', on); $('#vFold').textContent = on ? '+' : '–'; clampVideo(); }
 function bindVideo() {
   $('#micBtn').onclick = () => V.toggleMic();
   $('#camBtn').onclick = () => V.toggleCam();
@@ -2427,7 +2483,7 @@ function bindVideo() {
     S.vSound = true; $('#unmuteBtn').hidden = true;
     for (const v of $$('#remoteV, #vTiles video')) if (v.srcObject) { v.muted = false; v.play().catch(() => {}); }
   };
-  $('#vFold').onclick = () => { $('#video').classList.toggle('fold'); $('#vFold').textContent = $('#video').classList.contains('fold') ? '+' : '–'; clampVideo(); };
+  $('#vFold').onclick = () => foldVideo(!$('#video').classList.contains('fold'));
   $('#vSize').onclick = () => { const v = $('#video'); const order = ['v-s', 'v-m', 'v-l']; const i = order.findIndex((c) => v.classList.contains(c)); v.classList.remove(...order); v.classList.add(order[(i + 1) % 3]); requestAnimationFrame(clampVideo); };
   // 영상 창 끌어서 옮기기
   const head = $('#vHead'), box = $('#video');
@@ -2469,6 +2525,7 @@ const Net = {
   base: 0,                               // 학생·보조 화면: 이 기기에 저장돼 있던 마지막 번호
   cands: new Map(), admitQ: [], admitting: null, // 선생님: 들여보낼지 묻는 중인 연결
   studs: new Set(), focusDev: '', met: false,    // 선생님: 들어온 학생 기기들, 크게 보기로 한 기기
+  taken: 0,                              // 선생님: 수업 코드가 다른 기기에서 열려 있던 횟수
   viewers: new Set(),                    // 선생님: 보조 화면 연결들
   hb: 0, wd: 0, retryT: 0, openT: 0, lastReconnect: 0, calling: false, callAt: 0,
   opts() {
@@ -2519,7 +2576,7 @@ const Net = {
     this.peer = p;
     p.on('open', () => {
       if (this.peer !== p) return;
-      if (S.role === 't') { if (!this.ready().length) this.status(`학생 기다리는 중 · 코드 ${S.room}`, 'wait'); }
+      if (S.role === 't') { this.taken = 0; if ($('#takenDlg')) $('#dlg').close('x'); if (!this.ready().length) this.status(`학생 기다리는 중 · 코드 ${S.room}`, 'wait'); }
       else if (!this.liveConn()) this.connect();
     });
     p.on('connection', (c) => {
@@ -2561,6 +2618,8 @@ const Net = {
       this.peer = null;   // 먼저 비워 둬야 아래 안내가 '다시 연결하는 중'으로 바로 덮이지 않아요 (새 접속은 watch가 5초마다 시도)
       this.status('이 수업 코드가 다른 창이나 기기에서 열려 있어요. 그쪽을 닫거나, 이 기기는 선생님 보조 화면으로 들어와 주세요', 'bad');
       try { p.destroy(); } catch {}
+      // 새로고침 직후에는 잠깐 이럴 수 있어서, 10초쯤 계속 그럴 때만 물어봐요
+      if (++this.taken === 3 && !this.studs.size && !this.viewers.size && !$('#dlg').open) takenDialog();
     } else if (['network', 'socket-error', 'socket-closed', 'server-error', 'disconnected'].includes(t)) {
       if (!this.liveConn()) this.status('인터넷 연결을 확인하는 중', 'bad');
     } else if (t === 'browser-incompatible') {
@@ -2612,12 +2671,12 @@ const Net = {
     if (S.role === 's' && c === this.conn) {
       clearTimeout(this.openT);
       this.status('선생님이 확인하는 중', 'wait');
-      this.raw({ t: 'hello', role: 's', ver: 2, second: S.second ? 1 : 0, name: S.name, dev: S.dev, w: C.docWeight(S.doc), seq: this.seq, has: Object.keys(S.assets).filter((id) => !id.startsWith(MAT)) });
+      this.raw({ t: 'hello', role: 's', ver: 2, second: S.second ? 1 : 0, pc: CAM_LIST ? 1 : 0, name: S.name, dev: S.dev, w: C.docWeight(S.doc), seq: this.seq, has: Object.keys(S.assets).filter((id) => !id.startsWith(MAT)) });
     }
     if (S.role === 'v' && c === this.conn) {
       clearTimeout(this.openT);
       this.status('수업을 연 기기에서 허락하기를 기다리는 중', 'wait');
-      this.raw({ t: 'hello', role: 'v', ver: 2, name: S.name, dev: S.dev, key: S.vkey || '', w: C.docWeight(S.doc), has: Object.keys(S.assets).filter((id) => !id.startsWith(MAT)) });
+      this.raw({ t: 'hello', role: 'v', ver: 2, name: S.name, dev: S.dev, key: S.vkey || '', w: C.docWeight(S.doc), at: S.docAt, hist: S.doc.hist || [], has: Object.keys(S.assets).filter((id) => !id.startsWith(MAT)) });
     }
   },
   beat() {
@@ -2675,7 +2734,10 @@ const Net = {
     this.cands.set(c, m);
     if (m.role === 'v') {
       const key = LS.get('vkey:' + S.room, ''), devs = LS.get('vdev:' + S.room, []);
-      if ((key && m.key === key) || devs.includes(m.dev)) return this.admitViewer(c, m);
+      if ((key && m.key === key) || devs.includes(m.dev)) {
+        if (m.dev && !devs.includes(m.dev)) LS.set('vdev:' + S.room, [...devs, m.dev].slice(-10));   // 링크로 들어온 기기도 다음부터는 코드만 넣으면 돼요
+        return this.admitViewer(c, m);
+      }
       this.admitQ.push({ c, m }); return this.nextAdmit();
     }
     const allowed = LS.get('admit:' + S.room, []);
@@ -2685,6 +2747,7 @@ const Net = {
   nextAdmit() {
     if (this.admitting) return;
     const it = this.admitQ.shift(); if (!it) return;
+    if (it.up) { this.admitting = it; return this.pickNote(it); }
     if (!it.c.open || !this.cands.has(it.c)) return this.nextAdmit();
     this.admitting = it;
     const cur = this.names().join(', '), name = it.m.name;
@@ -2734,6 +2797,8 @@ const Net = {
     }
     // 같은 이름으로 다른 기기가 이미 들어와 있으면 필기용 둘째 기기로 봐요
     const mates = [...this.studs].filter((x) => x._name === m.name);
+    // 태블릿이 먼저 들어와 있어도 PC가 들어오면 PC가 주 화면이 돼요 (카메라·마이크·소리)
+    if (!m.second && m.pc) for (const x of mates) if (!x._second && x._hello && x._hello.pc === 0) { x._second = true; this.vsend(x, { t: 'second' }); }
     c._second = !!m.second || mates.some((x) => !x._second);
     this.studs.add(c); c._q = []; c._name = m.name; c._dev = m.dev || 'x'; c._ack = c._dev; c._hello = m; c._last = Date.now();
     onMessage(m, c);
@@ -2748,10 +2813,56 @@ const Net = {
     this.viewers.add(c); c._hello = m;
     // 이 기기에는 노트가 없고 선생님의 다른 기기에 남아 있으면, 그 노트를 받아서 이어 감
     if (S.fresh && C.docWeight(S.doc) === 0 && m.ver >= 2 && m.w > 0) this.vsend(c, { t: 'needState' });
+    else if (this.newer(m)) { c._wait = true; this.vsend(c, { t: 'needState' }); }
     else this.welcomeViewer(c);
     toast('보조 화면이 연결됐어요');
   },
+  // 들어온 보조 화면에, 이 기기가 모르는 수업에서 쓴 노트가 있는지
+  newer(m) {
+    if (!(m.ver >= 2) || !(m.w > 0) || !Array.isArray(m.hist)) return false;
+    const last = m.hist[m.hist.length - 1];
+    return last ? !(S.doc.hist || []).includes(last) : m.at > S.openAt;
+  },
+  weigh(c, m) {
+    const mine = C.marks(S.doc), theirs = C.marks(m.doc), inside = (a, b) => [...a].every((x) => b.has(x));
+    const still = S.docAt === S.openAt, grew = !!S.baseHist && (m.doc.hist || []).includes(S.baseHist);
+    if (still && (grew || (inside(mine, theirs) && mine.size < theirs.size))) return this.settle(c, m, true);
+    if (inside(theirs, mine)) return this.settle(c, m, false);
+    // 두 노트에 서로 없는 필기가 있으면 선생님이 골라요
+    this.admitQ = this.admitQ.filter((x) => !(x.up && x.c._dev === c._dev));
+    if (this.admitting && this.admitting.up && this.admitting.c._dev === c._dev) { this.admitting.c = c; this.admitting.up = m; return; }
+    this.admitQ.push({ c, up: m }); this.nextAdmit();
+  },
+  async settle(c, m, take) {
+    const mine = S.doc, at = S.docAt;
+    if (take) {
+      m.doc.hist = C.mergeHist(m.doc.hist, mine.hist);
+      m.doc.acks = Object.assign({}, m.doc.acks, { [c._ack]: m.seq || 0 });
+      adoptDoc(m.doc); keepOld(mine, at, '이 기기');
+      toast('보조 화면에 있던 더 새 노트로 이어서 해요', 4000);
+    } else {
+      if (![...C.marks(m.doc)].every((x) => C.marks(mine).has(x))) keepOld(m.doc, c._hello.at, '보조 화면');
+      S.doc.hist = C.mergeHist(m.doc.hist, S.doc.hist); scheduleSave();
+    }
+    c._wait = false; this.welcomeViewer(c);
+    if (take) for (const x of [...this.ready(), ...this.viewers]) if (x !== c && !x._wait) this.sendState(x);
+  },
+  pickNote(it) {
+    const row = (doc, at) => `${esc(whenText(at))}까지 · 글씨 ${inkCount(doc)}획`;
+    dialog(`<h3>두 기기의 노트가 달라요</h3><p>어느 노트로 수업할까요? 고르지 않은 노트도 지워지지 않아요. 메뉴(⋯)의 <b>바뀌기 전 노트</b>에서 되살릴 수 있어요.</p>
+      <p><b>보조 화면 노트</b><br>${row(it.up.doc, it.c._hello.at)}</p><p><b>이 기기 노트</b><br>${row(S.doc, S.docAt)}</p>
+      <div class="btns"><button value="take" class="primary">보조 화면 노트로</button><button value="keep">이 기기 노트로</button></div>`, (f, d) => {
+      d.onclose = () => {
+        d.onclose = null; this.admitting = null;
+        const v = d.returnValue;
+        if (v === 'take' || v === 'keep') this.settle(it.c, it.up, v === 'take');
+        else { this.admitQ.unshift(it); setTimeout(() => this.nextAdmit(), 1500); return; }
+        this.nextAdmit();
+      };
+    });
+  },
   welcomeViewer(c) {
+    stamp(); scheduleSave();
     const has = new Set((c._hello && c._hello.has) || []);
     this.vsend(c, { t: 'hello', role: 't', name: S.name, student: S.peerName, write: 1 });
     this.vsend(c, { t: 'state', doc: S.doc, ack: this.ackFor(c) });
@@ -2800,7 +2911,7 @@ const Net = {
       try { c.send(c._q[0]); c._q.shift(); } catch (e) { console.warn(e); break; }
     }
   },
-  fan(obj) { if (S.role === 't') this.many([...this.viewers], obj); },                 // 보조 화면 모두에게
+  fan(obj) { if (S.role === 't') this.many([...this.viewers].filter((c) => !c._wait), obj); },                 // 보조 화면 모두에게
   toStudents(obj) { if (S.role === 't') this.many(this.ready(), obj); },               // 학생 기기 모두에게
   relay(from, obj) { this.many([...this.ready(), ...this.viewers].filter((c) => c !== from), obj); },   // 보낸 기기만 빼고
   // 같은 학생의 다른 기기 (옛 화면은 이 정보를 몰라서 빼요)
@@ -2988,12 +3099,20 @@ function onMessage(m, c = null) {
         break;
       }
       S.peerName = m.name || '';
-      Net.status(`선생님 연결됨${S.peerName ? ' · ' + S.peerName : ''}`, 'ok');
+      Net.status(`선생님 연결됨${S.peerName ? ' · ' + S.peerName : ''}${S.second || m.second ? ' (보조 화면)' : ''}`, 'ok');
       if (m.second && !S.second) {
-        S.second = true; V.camOn = V.micOn = false; V.ui();
+        S.second = true; V.camOn = V.micOn = false; V.ui(); if (!CAM_LIST) foldVideo(true);
         V.ready = V.ready.then(() => V.quiet());
         toast('같은 이름의 다른 기기가 있어서 이 기기는 필기용으로 들어왔어요. 카메라·마이크·소리는 버튼을 누르면 켜져요', 6000);
       }
+      break;
+    }
+    case 'second': {
+      if (S.role !== 's' || S.second) break;
+      S.second = true; V.camOn = V.micOn = false; V.ui(); if (!CAM_LIST) foldVideo(true);
+      V.ready = V.ready.then(() => V.quiet());
+      V.ready.then(() => { $('#remoteV').muted = !S.vSound; $('#unmuteBtn').hidden = S.vSound; Net.startCall(); Net.raw({ t: 'media', mic: V.micOn, cam: V.camOn }); });
+      toast('PC로도 들어와서, 이 기기는 필기용 보조 화면이 됐어요', 5000);
       break;
     }
     case 'needState': {
@@ -3004,11 +3123,13 @@ function onMessage(m, c = null) {
     }
     case 'stateUp': {
       if (S.role !== 't' || !c) break;
+      if (c._wait && !S.fresh) { if (C.validDoc(m.doc)) Net.weigh(c, m); else { c._wait = false; Net.welcomeViewer(c); } break; }
+      c._wait = false;
       const took = S.fresh && C.validDoc(m.doc);
       if (took) {
         S.doc = m.doc; S.docAt = Date.now();
         S.doc.acks = Object.assign({}, m.doc.acks, { [c._ack]: m.seq || 0 });
-        S.fresh = false; S.undo = []; S.redo = []; updateUndo(); clearSel();
+        S.fresh = false; S.openAt = S.docAt; S.baseHist = (S.doc.hist || []).slice(-1)[0] || ''; S.undo = []; S.redo = []; updateUndo(); clearSel();
         pathCache.clear(); boxCache.clear();
         for (const b of S.boards) { b.layout(); b.clampCam(); b.dirtyBase = true; }
         saveNow(); updatePageBar(); renderHw();
@@ -3190,7 +3311,7 @@ function bindKeys() {
 function cleanRoom(v) { return v.toLowerCase().trim().replace(/\s+/g, '-').replace(/[^a-z0-9_-]/g, '').slice(0, 24); }
 // 브라우저가 옛 index.html을 잠깐 갖고 있어도 앱이 멈추지 않게, 새로 생긴 칸이 없으면 만들어 둠
 function ensureParts() {
-  if (!$('#penRow')) $('#enterBtn').insertAdjacentHTML('beforebegin', '<label class="pen-row" id="penRow" hidden><input type="checkbox" id="penOnly">이 기기는 필기만 해요 (카메라·마이크·소리 끔)</label>');
+  if (!$('.role[data-role="s2"]')) $('.role-row').insertAdjacentHTML('beforeend', '<button class="role role-v" data-role="s2"><b>학생 보조 화면</b><span>PC로 수업을 보면서, 이 태블릿으로는 필기만 해요</span></button>');
   if (!$('#hwEnter')) $('#enterBtn').insertAdjacentHTML('afterend', '<button type="button" id="hwEnter" class="big hw-enter" hidden>숙제 하기 (수업이 없을 때)</button>');
   if (!$('#vTiles')) $('.v-ctl').insertAdjacentHTML('beforebegin', '<div id="vTiles" class="none"></div>');
 }
@@ -3199,7 +3320,9 @@ function lobby() {
   const qs = new URLSearchParams(location.search);
   const roomQ = cleanRoom(qs.get('room') || '');
   S.vkey = (qs.get('view') || '').replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 40);
-  $('#nameIn').value = S.name;
+  let pen = null;   // 학생 PC의 '내 태블릿 연결' 링크로 열었을 때 (#pen=이름)
+  { const h = /^#pen(?:=(.*))?$/.exec(location.hash); if (h) { try { pen = decodeURIComponent(h[1] || '').trim().slice(0, 20); } catch { pen = ''; } } }
+  $('#nameIn').value = pen || S.name;
   // 카카오톡 안에서 열면 카메라가 안 되는 경우가 많아요
   if (/KAKAOTALK/i.test(navigator.userAgent)) {
     const box = $('#inapp'); box.hidden = false;
@@ -3213,44 +3336,64 @@ function lobby() {
     role = r;
     $$('.role').forEach((b) => b.classList.toggle('on', b.dataset.role === r));
     $('#roomBox').hidden = false;
-    const recent = LS.get('recent', []).filter((x) => x.role === r).slice(0, 6);
+    const recent = LS.get('recent', []).filter((x) => x.role === (r === 's2' ? 's' : r)).slice(0, 6);
     if (r === 'v') {
       $('#roomIn').value = roomQ || recent[0]?.room || LS.get('recent', []).find((x) => x.role === 't')?.room || '';
-      $('#roomHint').textContent = S.vkey ? '선생님의 다른 기기에서 받은 링크라 바로 이어져요.' : '다른 기기에서 연 수업 코드를 넣어요. 처음 한 번은 그 기기에서 허락하면 돼요.';
+      $('#roomHint').textContent = S.vkey ? '선생님의 다른 기기에서 받은 링크라 바로 이어져요.' : 'PC에서 연 수업 코드를 넣어요. 처음 한 번은 PC에서 허락하면 돼요.';
     } else if (r === 't') {
       $('#roomIn').value = roomQ || recent[0]?.room || ('class-' + C.uid(4));
-      $('#roomHint').textContent = '영문 소문자·숫자로 정해요. 학생마다 코드를 하나씩 정해 두면 그 학생 노트가 계속 이어져요 (예: sunju, yejin).';
+      $('#roomHint').textContent = '영문 소문자·숫자로 정해요. 학생마다 코드를 하나씩 정해 두면 그 학생 노트가 계속 이어져요 (예: sunju, yejin).' + (CAM_LIST ? '' : ' PC로 수업을 열었다면 이 기기는 선생님 보조 화면으로 들어가요.');
+    } else if (r === 's2') {
+      $('#roomIn').value = roomQ || recent[0]?.room || '';
+      $('#roomHint').textContent = 'PC에서 쓴 이름과 코드를 똑같이 넣어요. 카메라·마이크·소리는 PC 것을 써요.';
     } else {
       $('#roomIn').value = roomQ || recent[0]?.room || '';
       $('#roomHint').textContent = roomQ ? '선생님께 받은 링크라 코드가 이미 들어 있어요.' : '선생님께 받은 수업 코드를 넣어요.';
     }
     $('#recent').innerHTML = recent.length ? '<span>최근</span>' + recent.map((x) => `<button type="button" data-r="${esc(x.room)}">${esc(x.room)}</button>`).join('') : '';
-    $('#penRow').hidden = r !== 's'; $('#hwEnter').hidden = r !== 's';
-    $('#enterBtn').textContent = r === 't' ? '수업방 열기' : r === 'v' ? '보조 화면 열기' : '수업 들어가기';
+    $('#hwEnter').hidden = r !== 's';
+    $('#enterBtn').textContent = r === 't' ? '수업방 열기' : r === 'v' || r === 's2' ? '보조 화면 열기' : '수업 들어가기';
   };
   $$('.role').forEach((b) => (b.onclick = () => pick(b.dataset.role)));
   $('#recent').onclick = (e) => { if (e.target.dataset.r) $('#roomIn').value = e.target.dataset.r; };
   $('#roomIn').addEventListener('input', (e) => { const c = cleanRoom(e.target.value); if (c !== e.target.value) e.target.value = c; });
   for (const id of ['#nameIn', '#roomIn']) $(id).addEventListener('keydown', (e) => { if (e.key === 'Enter' && role) { e.preventDefault(); $('#enterBtn').click(); } });
-  if (roomQ && S.vkey) pick('v'); else if (roomQ) pick('s'); else if (LS.get('lastRole', '')) pick(LS.get('lastRole', ''));
-  $('#penOnly').checked = !!LS.get('penOnly', false);
+  let auto = ''; try { auto = sessionStorage.getItem('yj.auto') || ''; sessionStorage.removeItem('yj.auto'); } catch {}
+  // 전에 '이 기기는 필기만 해요'를 켜 둔 기기는 학생 보조 화면으로
+  const last = LS.get('lastRole', '') === 's' && LS.get('penOnly', false) ? 's2' : LS.get('lastRole', '');
+  if (auto === 'v' || (roomQ && (S.vkey || location.hash === '#v'))) pick('v'); else if (roomQ) pick(pen !== null ? 's2' : 's'); else if (last) pick(last);
   let busy = false;
   $('#hwEnter').onclick = () => { S.hwMode = true; $('#enterBtn').onclick(); S.hwMode = busy; };
   $('#enterBtn').onclick = async () => {
     if (busy) return;
     const room = cleanRoom($('#roomIn').value).replace(/[-_]{2,}/g, '-').replace(/^[-_]+|[-_]+$/g, '');
-    const name = $('#nameIn').value.trim().slice(0, 20);
+    const name = $('#nameIn').value.trim().slice(0, 20) || (role === 'v' ? '선생님' : '');
     if (!name) { $('#nameIn').focus(); return toast('이름을 넣어 주세요'); }
     if (!room) { $('#roomIn').focus(); return toast('수업 코드를 넣어 주세요'); }
     busy = true;
     S.name = name; LS.set('name', name); LS.set('lastRole', role);
-    const rec = LS.get('recent', []).filter((x) => !(x.room === room && x.role === role));
-    rec.unshift({ room, role }); LS.set('recent', rec.slice(0, 20));
-    if (role === 's') history.replaceState(null, '', '?room=' + encodeURIComponent(room));
-    if (role === 'v') history.replaceState(null, '', '?room=' + encodeURIComponent(room) + (S.vkey ? '&view=' + encodeURIComponent(S.vkey) : ''));
-    if (role === 's') { S.second = $('#penOnly').checked; LS.set('penOnly', S.second); if (S.hwMode) S.second = true; }
-    await enter(role, room);
+    const pad = role === 's2', as = pad ? 's' : role;
+    const rec = LS.get('recent', []).filter((x) => !(x.room === room && x.role === as));
+    rec.unshift({ room, role: as }); LS.set('recent', rec.slice(0, 20));
+    LS.set('penOnly', false);
+    if (as === 's') history.replaceState(null, '', '?room=' + encodeURIComponent(room) + (pad ? '#pen' : ''));
+    if (role === 'v') history.replaceState(null, '', '?room=' + encodeURIComponent(room) + (S.vkey ? '&view=' + encodeURIComponent(S.vkey) : '#v'));   // 새로고침해도 보조 화면으로
+    if (as === 's') S.second = pad || S.hwMode;
+    await enter(as, room);
   };
+  if (auto === 'v') $('#enterBtn').click();
+}
+// 태블릿에서도 '선생님으로 시작'을 눌렀을 때: 이미 PC로 열어 둔 수업이면 보조 화면으로 바꿔 들어가요
+function takenDialog() {
+  dialog(`<h3 id="takenDlg">이 수업은 다른 기기에서 이미 열려 있어요</h3><p>이 기기로는 필기만 하려면 <b>보조 화면으로 들어가기</b>를 눌러요. 먼저 연 기기에서 한 번 허락해 주면 돼요.</p><p>이 기기로 수업을 열려면 다른 기기에서 <b>수업 나가기</b>를 눌러 주세요. 잠시 뒤 저절로 열려요.</p>
+    <div class="btns"><button value="v" class="primary">보조 화면으로 들어가기</button><button value="x">기다리기</button></div>`, (f, d) => {
+    d.onclose = async () => {
+      d.onclose = null; if (d.returnValue !== 'v') return;
+      await saveNow(); Net.close();
+      try { sessionStorage.setItem('yj.auto', 'v'); } catch {}
+      location.href = location.pathname + '?room=' + encodeURIComponent(S.room);
+    };
+  });
 }
 
 async function enter(role, room) {
@@ -3273,6 +3416,7 @@ async function enter(role, room) {
   }
   if (!S.doc.acks) S.doc.acks = {};
   S.fresh = !saved && !useTwin;
+  S.openAt = S.docAt; S.sess = C.uid(8); S.baseHist = (S.doc.hist || []).slice(-1)[0] || '';
   if (role !== 't' && saved) { Net.log = Array.isArray(saved.log) ? saved.log : []; Net.seq = Net.base = saved.seq || 0; }
   S.showNb = role === 's' ? 's' : 't';
   // 나란히 보기: 이 기기에서 마지막에 고른 대로. 처음이면 태블릿·PC에서는 켜진 채로 (휴대폰은 좁아서 꺼 둬요)
@@ -3293,6 +3437,8 @@ async function enter(role, room) {
     updateFollow();
   } else if (S.second) V.ready = V.quiet();   // 필기만 하기로 한 기기
   else V.ready = V.start().catch((err) => { console.warn(err); return V.stream; });
+  // 필기만 하는 태블릿은 영상이 노트를 가리지 않게 접어 둬요 (얼굴은 PC로 봐요. +를 누르면 펴져요)
+  if (!CAM_LIST && !S.hwMode && (role === 'v' || S.second)) foldVideo(true);
   Net.start();
   if (role === 't' && !saved) setTimeout(inviteDialog, 600);
   addEventListener('pagehide', () => { hwFlush(); saveNow(); });
