@@ -21,7 +21,7 @@ jobs:
     runs-on: ubuntu-latest
     environment:
       name: github-pages
-      url: ${{ steps.deployment.outputs.page_url }}
+      url: ${{ steps.first.outputs.page_url || steps.second.outputs.page_url }}
     steps:
       - uses: actions/checkout@v5
 
@@ -38,5 +38,14 @@ jobs:
         with:
           path: site
 
-      - id: deployment
+      # GitHub이 방금 올린 파일을 바로 못 찾을 때가 있어서, 실패하면 잠깐 쉬고 한 번 더 올려요
+      - id: first
+        uses: actions/deploy-pages@v5
+        continue-on-error: true
+
+      - if: steps.first.outcome == 'failure'
+        run: sleep 45
+
+      - id: second
+        if: steps.first.outcome == 'failure'
         uses: actions/deploy-pages@v5
