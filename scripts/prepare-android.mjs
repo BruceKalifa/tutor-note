@@ -1,5 +1,5 @@
 // `npx cap add android`로 만든 안드로이드 프로젝트를 이 앱에 맞게 손봐요.
-//  - 카메라·마이크 권한, 아이콘·시작 화면, 버전 번호, 서명 설정
+//  - 카메라·마이크 권한, 아이콘·시작 화면, S펜 버튼, 버전 번호, 서명 설정
 // 사용: node scripts/prepare-android.mjs
 // 서명: 환경 변수 YJ_KEYSTORE(파일 경로), YJ_STORE_PASSWORD, YJ_KEY_ALIAS, YJ_KEY_PASSWORD가 있으면 그 열쇠로,
 //       없으면 저장소에 들어 있는 공용 열쇠(android-config/shared-debug.keystore)로 서명해요.
@@ -30,6 +30,22 @@ writeFileSync(mfPath, mf);
 
 // 2) 아이콘과 시작 화면
 cpSync(resolve(repo, 'android-config/res'), resolve(app, 'src/main/res'), { recursive: true });
+
+// 2-1) S펜 버튼을 지우개로 (android-config/MainActivity.java)
+const appId = JSON.parse(readFileSync(resolve(repo, 'capacitor.config.json'), 'utf8')).appId;
+const maPath = resolve(app, 'src/main/java', ...appId.split('.'), 'MainActivity.java');
+must(existsSync(maPath), 'MainActivity.java (' + maPath + ')');
+let ma = readFileSync(maPath, 'utf8');
+if (!ma.includes('dispatchTouchEvent')) {
+  // 기본 틀의 다른 설정은 그대로 두고, 우리 파일의 클래스 안쪽만 끼워 넣어요
+  const ours = readFileSync(resolve(repo, 'android-config/MainActivity.java'), 'utf8');
+  const body = ours.slice(ours.indexOf('BridgeActivity {') + 'BridgeActivity {'.length, ours.lastIndexOf('}'));
+  must(/class MainActivity extends BridgeActivity\s*\{/.test(ma) && /^package .*;$/m.test(ma), 'MainActivity.java 안의 클래스');
+  const end = ma.lastIndexOf('}');
+  ma = ma.slice(0, end).trimEnd() + '\n' + body.trimEnd() + '\n}\n';
+  if (!ma.includes('import android.view.MotionEvent;')) ma = ma.replace(/^(package .*;)$/m, '$1\n\nimport android.view.MotionEvent;');
+  writeFileSync(maPath, ma);
+}
 
 // 3) 버전 번호와 서명
 const gPath = resolve(app, 'build.gradle');

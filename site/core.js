@@ -30,7 +30,7 @@ export function docWeight(doc) {
     n += Math.max(0, pages.length - 1);
     for (const p of pages) n += p.strokes.length + (p.img ? 1 : 0);
   }
-  return n;
+  return n + ((doc && Array.isArray(doc.hw) && doc.hw.length) || 0);
 }
 
 // 받은 문서가 이 앱 형식인지 가볍게 확인
@@ -101,7 +101,126 @@ export function applyOp(doc, nb, op) {
       if ('h' in op) pg.h = op.h;
       break;
     }
+    default: if (String(op.k).startsWith('hw')) applyHw(doc, op);
   }
+}
+
+// ---------- 숙제 ----------
+// doc.hw = [{ id, title, due, at, pages:[쪽 id], q:['1','2',…], show, key:{번호:정답}, ans:{번호:{v,p,y}}, subs:[{at,v:{번호:답}}], marks:{번호:{ok,v}} }]
+//  hwSet {hw} 내기·고치기(선생님)   hwDel {id}   hwMark {id,q,ok,v} 직접 채점(선생님)
+//  hwAns {id,q,v,p,y} 답 쓰기       hwSub {id,at} 제출
+function applyHw(doc, op) {
+  const list = Array.isArray(doc.hw) ? doc.hw : (doc.hw = []);
+  if (op.k === 'hwSet') {
+    if (!op.hw || typeof op.hw.id !== 'string') return;
+    const old = list.find((h) => h.id === op.hw.id), { id, title, due, at, pages, q, show, key } = op.hw;
+    const now = { id, title: String(title || '숙제'), due: due || '', at: at || 0, pages: Array.isArray(pages) ? pages : [], q: (Array.isArray(q) ? q : []).map(String), show: !!show };
+    if (key) now.key = clone(key);
+    if (old) { delete old.key; Object.assign(old, now); } else list.push({ ...now, ans: {}, subs: [], marks: {} });
+    return;
+  }
+  const h = list.find((x) => x.id === op.id); if (!h) return;
+  if (op.k === 'hwDel') doc.hw = list.filter((x) => x !== h);
+  else if (op.k === 'hwAns') { if (h.q.includes(String(op.q))) h.ans[op.q] = { v: String(op.v ?? '').slice(0, 200), p: op.p, y: op.y }; }
+  else if (op.k === 'hwSub') { if (!h.subs.some((x) => x.at === op.at)) h.subs.push({ at: op.at, v: Object.fromEntries(Object.entries(h.ans).map(([k, a]) => [k, a.v])) }); }
+  else if (op.k === 'hwMark') { if (op.ok == null) delete h.marks[op.q]; else h.marks[op.q] = { ok: !!op.ok, v: String(op.v ?? '') }; }
+}
+// 학생이 보내도 되는 연산인지 (숙제 내기·채점은 선생님만)
+export function studentOpOk(op) {
+  if (!op) return false;
+  if (op.k === 'batch') return Array.isArray(op.ops) && op.ops.every(studentOpOk);
+  return !['hwSet', 'hwDel', 'hwMark'].includes(op.k);
+}
+// 정답을 아직 안 보여 주기로 한 숙제는 학생에게 정답을 빼고 보냄
+export function hideKeys(doc) {
+  if (!doc || !Array.isArray(doc.hw) || !doc.hw.some((h) => h.key && !h.show)) return doc;
+  return { ...doc, hw: doc.hw.map((h) => { if (h.show) return h; const { key, ...rest } = h; return rest; }) };
+}
+// 정답 글 → [{n:'1', a:'3'}]. 한 줄에 하나씩, 또는 "1) 3  2) 5", 또는 쉼표·띄어쓰기로 이어 쓰기
+export function parseKey(text) {
+  const t = String(text || '').replace(/\r/g, '').trim(); if (!t) return [];
+  const numbered = /(?:^|[\s,])(\d{1,3})\s*(?:[):번]|\.(?=\s))\s*/g;
+  let parts;
+  if (/^\d{1,3}\s*(?:[):번]|\.\s)/.test(t)) {
+    const at = [...t.matchAll(numbered)];
+    parts = at.map((m, i) => ({ n: m[1], a: t.slice(m.index + m[0].length, i + 1 < at.length ? at[i + 1].index : t.length).trim().replace(/,$/, '').trim() }));
+  } else {
+    const list = t.includes('\n') ? t.split('\n') : t.split(/[,\s]+/);
+    parts = list.map((a) => a.trim()).filter(Boolean).map((a, i) => ({ n: String(i + 1), a }));
+  }
+  const seen = new Set();
+  return parts.filter((x) => !seen.has(x.n) && seen.add(x.n)).slice(0, 200).map((x) => ({ n: x.n, a: x.a === '?' ? '' : x.a }));
+}
+// 답 글자 다듬기 (전각 → 반각, 여러 빼기·곱하기 기호 → 하나로, ① → 1, 3번 → 3)
+function tidy(v) {
+  let s = String(v ?? '').normalize('NFKC').replace(/[\s\u200b]+/g, '');
+  s = s.replace(/[−–—‐‑]/g, '-').replace(/[×·⋅∙]/g, '*').replace(/÷/g, '/').replace(/<=|≦/g, '≤').replace(/>=|≧/g, '≥').replace(/π/g, 'pi').replace(/또는|or|그리고/g, ',');
+  const c = String(v ?? '').trim().match(/^[\(]?([①-⑨1-9])[\)]?번?$/); if (c) return c[1].normalize('NFKC');
+  return s.replace(/\^\{([^}]*)\}/g, '^($1)');
+}
+// 위첨자는 NFKC에서 보통 숫자가 돼 버리므로 먼저 ^로
+const SUP = '⁰¹²³⁴⁵⁶⁷⁸⁹';
+const unsup = (v) => String(v ?? '').replace(/[⁻]?[⁰¹²³⁴⁵⁶⁷⁸⁹]+/g, (m) => '^(' + [...m].map((c) => (c === '⁻' ? '-' : SUP.indexOf(c))).join('') + ')');
+// 숫자 식 계산: 1/2, 2√3, -3^2, (1+√5)/2, 2pi. 못 읽으면 null
+function calc(src) {
+  const s = src.replace(/√/g, 'r').replace(/sqrt/gi, 'r'); let i = 0;
+  const bad = () => { throw 0; };
+  const add = () => { let v = mul(); while (s[i] === '+' || s[i] === '-') { const o = s[i++], w = mul(); v = o === '+' ? v + w : v - w; } return v; };
+  const mul = () => {
+    let v = un();
+    for (;;) {
+      if (s[i] === '*') { i++; v *= un(); } else if (s[i] === '/') { i++; v /= un(); }
+      else if (i < s.length && (/[r(]/.test(s[i]) || s.startsWith('pi', i))) v *= pow();   // 곱하기 생략: 2√3, 3(2+1), 2pi
+      else return v;
+    }
+  };
+  const un = () => { if (s[i] === '-') { i++; return -un(); } if (s[i] === '+') { i++; return un(); } return pow(); };
+  const pow = () => { const b = atom(); if (s[i] === '^') { i++; return Math.pow(b, un()); } return b; };
+  const atom = () => {
+    if (s[i] === '(') { i++; const v = add(); if (s[i++] !== ')') bad(); return v; }
+    if (s[i] === 'r') { i++; return Math.sqrt(atom()); }
+    if (s.startsWith('pi', i)) { i += 2; return Math.PI; }
+    const m = /^(\d+\.?\d*|\.\d+)/.exec(s.slice(i)); if (!m) bad(); i += m[0].length; return parseFloat(m[0]);
+  };
+  try { if (!s) return null; const v = add(); return i === s.length && Number.isFinite(v) ? v : null; } catch { return null; }
+}
+const UNIT = /(?:cm|mm|km|kg|ml)?(?:\^\(?[23]\)?)?$|[가-힣°%]+$/i;
+function numOf(s) { const v = calc(s); return v != null ? v : calc(s.replace(UNIT, '')); }
+function splitTop(s) {
+  if (/^-?\d{1,3}(,\d{3})+(\.\d+)?$/.test(s)) return [s.replace(/,/g, '')];
+  const out = []; let d = 0, a = 0;
+  for (let i = 0; i < s.length; i++) { if ('([{'.includes(s[i])) d++; else if (')]}'.includes(s[i])) d--; else if (s[i] === ',' && d <= 0) { out.push(s.slice(a, i)); a = i + 1; } }
+  out.push(s.slice(a));
+  return out.filter(Boolean).flatMap((x) => { const k = x.indexOf('±'); return k < 0 ? [x] : [x.slice(0, k) + (k ? '+' : '') + x.slice(k + 1), x.slice(0, k) + '-' + (k ? x.slice(k + 1) : `(${x.slice(1)})`)]; });
+}
+function sameOne(a, b) {
+  const strip = (x) => x.replace(/^[a-zA-Zα-ωΑ-Ω]=/, '');
+  const pa = /^[a-zA-Zα-ω]=/.exec(a), pb = /^[a-zA-Zα-ω]=/.exec(b);
+  if (pa && pb && pa[0].toLowerCase() !== pb[0].toLowerCase()) return false;
+  a = strip(a); b = strip(b);
+  // 좌표: 자리마다 비교
+  if (/^\(.*\)$/.test(a) && /^\(.*\)$/.test(b) && a.includes(',') && b.includes(',')) {
+    const x = splitTop(a.slice(1, -1)), y = splitTop(b.slice(1, -1));
+    return x.length === y.length && x.every((v, i) => sameOne(v, y[i]));
+  }
+  const x = numOf(a), y = numOf(b);
+  if (x != null && y != null) return Math.abs(x - y) <= 1e-9 * Math.max(1, Math.abs(x));
+  const flat = (v) => v.replace(/\*/g, '').replace(/\^\((-?\w+)\)/g, '^$1').toLowerCase();
+  return flat(a) === flat(b);
+}
+/** 학생 답이 정답과 같은지. 여러 값이면 순서는 상관없어요 (1, 3 = 3, 1) */
+export function sameAnswer(key, given) {
+  const a = splitTop(tidy(unsup(key))), b = splitTop(tidy(unsup(given)));
+  if (!a.length || !b.length) return false;
+  return a.every((x) => b.some((y) => sameOne(x, y))) && b.every((y) => a.some((x) => sameOne(x, y)));
+}
+/** 한 문제의 결과: 'ok' 맞음, 'no' 틀림, 'none' 답 없음, 'wait' 선생님이 봐야 함 */
+export function gradeOne(h, n, v) {
+  const given = v === undefined ? (h.ans[n] ? h.ans[n].v : '') : v;
+  const mk = h.marks && h.marks[n]; if (mk && mk.v === given) return mk.ok ? 'ok' : 'no';
+  if (!String(given || '').trim()) return 'none';
+  if (!h.key || !h.key[n]) return 'wait';
+  return sameAnswer(h.key[n], given) ? 'ok' : 'no';
 }
 
 export function transformStroke(s, m) {

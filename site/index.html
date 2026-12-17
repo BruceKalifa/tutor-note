@@ -32,12 +32,13 @@
     <div class="role-row">
       <button class="role" data-role="t"><b>선생님으로 시작</b><span>수업방을 열고 학생을 초대해요</span></button>
       <button class="role" data-role="s"><b>학생으로 참여</b><span>선생님께 받은 수업 코드로 들어가요</span></button>
-      <button class="role role-v" data-role="v"><b>선생님 보조 화면 (PC)</b><span>태블릿에서 연 수업을 PC 큰 화면으로 같이 봐요. 보기만 해요</span></button>
+      <button class="role role-v" data-role="v"><b>선생님 보조 화면 (둘째 기기)</b><span>PC나 태블릿에서 연 수업에 선생님의 다른 기기로 들어가요. 여기서도 필기해요</span></button>
     </div>
     <div id="roomBox" hidden>
       <label class="field">수업 코드<input id="roomIn" maxlength="24" autocapitalize="off" autocomplete="off" spellcheck="false" placeholder="예: sunju"></label>
       <p class="hint" id="roomHint"></p>
       <div id="recent"></div>
+      <label class="pen-row" id="penRow" hidden><input type="checkbox" id="penOnly">이 기기는 필기만 해요 (카메라·마이크·소리 끔)</label>
       <button id="enterBtn" class="primary big">들어가기</button>
     </div>
     <p class="foot">영상과 필기는 두 기기 사이에 바로(P2P) 오가요. 수업 노트는 이 기기 브라우저에도 저장돼요.</p>
@@ -51,7 +52,7 @@
     <div class="tabs" id="tabs"></div>
     <div class="top-right">
       <button id="bookBtn" class="icon-btn ghost" title="교재 펼치기">교재</button>
-      <button id="splitBtn" class="icon-btn wide-only" title="두 노트 나란히 보기">나란히</button>
+      <button id="splitBtn" class="icon-btn" title="두 노트 나란히 보기">나란히</button>
       <button id="inviteBtn" class="icon-btn t-only" title="학생 초대">초대</button>
       <button id="menuBtn" class="icon-btn" title="메뉴">⋯</button>
     </div>
@@ -101,6 +102,7 @@
       <video id="localV" autoplay playsinline muted></video>
       <button id="unmuteBtn" hidden>소리 켜기</button>
     </div>
+    <div id="vTiles" class="none"></div>
     <div class="v-ctl">
       <button id="micBtn" title="마이크">마이크</button>
       <button id="camBtn" title="카메라">카메라</button>

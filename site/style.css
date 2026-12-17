@@ -91,6 +91,58 @@ b{font-weight:650}
 .board{flex:1;position:relative;overflow:hidden;touch-action:none}
 .board+.board{border-left:1px solid #c7d7df;box-shadow:-1px 0 0 #f7fbfc}
 .board canvas{position:absolute;inset:0;width:100%;height:100%;touch-action:none;display:block}
+/* 세로 화면에서는 두 노트를 위아래로 */
+@media(max-aspect-ratio:1/1){#boards{flex-direction:column}.board+.board{border-left:0;border-top:1px solid #c7d7df;box-shadow:0 -1px 0 #f7fbfc}}
+/* 숙제: 노트 왼쪽 칸(세로 화면에서는 위쪽). 노트를 가리지 않아요 */
+#hwPanel{order:-1;flex:0 0 292px;min-width:0;overflow:auto;padding:12px;background:var(--paper);border-right:1px solid var(--line);font-size:14px;-webkit-overflow-scrolling:touch}
+#hwPanel[hidden]{display:none}
+#hwPanel+.board{border-left:0}
+#hwPanel h3{margin:8px 0 2px;font-size:16px;font-weight:700}
+#hwPanel select{width:100%;margin:8px 0 2px;padding:9px 8px;border:1px solid var(--line);border-radius:9px;background:#fbfdfe;font:inherit;font-weight:600;color:var(--ink)}
+.hw-head{display:flex;align-items:center;gap:6px}
+.hw-head b{flex:1;font-size:15px;color:var(--mut)}
+.hw-head button,.hw-foot button{padding:8px 11px;border-radius:9px;background:var(--soft);font-size:13.5px;font-weight:600}
+#hwPanel .pri{background:var(--deep);color:#fff}
+.hw-info{margin:2px 0 6px;color:var(--mut);font-size:13px}
+.hw-none{color:var(--mut);line-height:1.6}
+.hw-sum{margin:6px 0;padding:9px 11px;border-radius:10px;background:var(--soft);line-height:1.5}
+.hw-sum .bad{color:#c62f34}
+.hw-only{display:flex;align-items:center;gap:7px;margin:6px 0;font-size:13.5px}
+.hw-only input{width:18px;height:18px;accent-color:var(--acc)}
+.hw-row,.hw-cap{display:grid;grid-template-columns:40px 1fr 70px 36px;align-items:center;gap:6px}
+.hw-cap{margin-top:8px;color:var(--mut);font-size:12px}
+body:not(.is-t):not(.is-v) .hw-row{grid-template-columns:40px 1fr 36px}
+.hw-row{min-height:46px;border-bottom:1px solid var(--line2)}
+.hw-row .no{height:36px;border-radius:9px;background:var(--soft);font-weight:700;font-variant-numeric:tabular-nums}
+.hw-row .av,.hw-row .kv{min-width:0;overflow-wrap:anywhere}
+.hw-row .kv{color:var(--mut)}
+.hw-row em{color:var(--faint);font-style:normal}
+.hw-row small{display:block;color:var(--mut);font-size:11.5px}
+.hw-row input{width:100%;min-width:0;height:38px;padding:0 10px;border:1px solid var(--line);border-radius:9px;background:#fbfdfe;font-size:16px;color:var(--ink);box-sizing:border-box}
+.hw-row input:focus{outline:none;border-color:var(--acc);box-shadow:0 0 0 3px var(--acc-soft)}
+.hw-row .mk{display:grid;place-items:center;width:36px;height:36px;border-radius:9px;font-style:normal;font-size:19px;font-weight:700;color:var(--mut)}
+.hw-row .mk.ok{color:#12805f}.hw-row .mk.no,.hw-row .mk.none{color:#c62f34}
+.hw-row button.mk{background:var(--soft)}
+.hw-foot{position:sticky;bottom:-12px;display:flex;flex-wrap:wrap;gap:6px;margin:0 -12px -12px;padding:10px 12px 12px;background:var(--paper);border-top:1px solid var(--line2)}
+.hw-foot .pri{flex:1 0 100%;padding:12px}
+.hw-foot .on{background:var(--acc-soft);color:var(--acc)}
+.hw-sym{display:flex;flex:1 0 100%;gap:4px}
+.hw-sym button{flex:1;min-width:0;padding:8px 0;font-size:15px}
+#hwBtn{position:relative}
+#hwBtn.on{background:var(--acc-soft);color:var(--acc)}
+#hwBtn.news::after{content:"";position:absolute;right:4px;top:4px;width:8px;height:8px;border-radius:50%;background:#e5484d}
+.hw-open #swapBtn.left{left:calc(308px + var(--sal))}
+.hw-mode #video,.hw-mode #splitBtn,.hw-mode #askBtn,.hw-mode #followBtn{display:none!important}
+.hw-enter{margin-top:8px;width:100%;background:var(--soft);border:1px solid var(--line);color:var(--deep);font-weight:650;border-radius:var(--r);padding:12px}
+#dlgForm textarea,#dlgForm input[type=date]{padding:10px 12px;border:1px solid var(--line);border-radius:var(--r);background:#fbfdfe;font:inherit;font-weight:400;color:var(--ink);resize:vertical;width:100%;box-sizing:border-box}
+@media(max-aspect-ratio:1/1){#hwPanel{flex:0 0 40%;border-right:0;border-bottom:1px solid var(--line)}
+  /* 세로 화면: 번호를 두 줄로, 아래 단추는 한 줄로 줄여서 답 칸이 잘 보이게 */
+  .hw-foot{flex-wrap:nowrap}.hw-foot .pri{flex:none;padding:9px 12px}.hw-sym{flex:1 1 0;min-width:0;overflow-x:auto}.hw-sym button{min-width:30px}
+.hw-open #swapBtn.left{left:calc(16px + var(--sal))}}
+@media(max-width:700px){#bookBtn{display:none}}
+/* 휴대폰: 제목 줄을 합쳐서 답 칸이 더 보이게 */
+@media(max-width:600px) and (max-aspect-ratio:1/1){#hwPanel{flex-basis:48%}body:not(.is-t):not(.is-v) .hw-head{float:right}body:not(.is-t):not(.is-v) .hw-head b{display:none}#hwPanel h3{margin-top:0}.hw-sum{margin:4px 0;padding:6px 10px}.hw-only{margin:2px 0}.hw-sym{scrollbar-width:none}.hw-sym::-webkit-scrollbar{display:none}}
+@media(max-aspect-ratio:1/1) and (min-width:600px){.hw-rows{display:grid;grid-template-columns:1fr 1fr;gap:0 18px}.hw-cap{display:none}}
 .board .label{position:absolute;left:10px;top:8px;padding:2px 9px;border-radius:7px;background:rgba(255,255,255,.9);border:1px solid var(--line);color:var(--mut);font-size:12px;font-weight:600;pointer-events:none;z-index:2}
 #pageBar{position:absolute;left:50%;bottom:calc(12px + var(--sab));transform:translateX(-50%);display:flex;align-items:center;gap:1px;background:var(--paper);border:1px solid var(--line);border-radius:999px;padding:3px;box-shadow:0 4px 14px rgba(36,86,110,.10);z-index:5}
 .pg{width:38px;height:38px;border-radius:50%;font-size:20px;line-height:1;color:var(--mut)}
@@ -109,7 +161,7 @@ b{font-weight:650}
 /* ---------- 영상 ---------- */
 #video{position:absolute;right:calc(12px + var(--sar));top:116px;width:260px;background:var(--paper);border:1px solid var(--line);border-radius:12px;overflow:hidden;box-shadow:0 10px 28px rgba(36,86,110,.14);z-index:8}
 #video.v-s{width:170px}#video.v-l{width:min(440px,70vw)}
-#video.fold .v-body,#video.fold .v-ctl{display:none}
+#video.fold .v-body,#video.fold .v-ctl,#video.fold #vTiles{display:none}
 .v-head{display:flex;align-items:center;gap:4px;padding:4px 6px 4px 10px;cursor:move;touch-action:none;font-size:12.5px;color:var(--mut);background:#f5f9fb;border-bottom:1px solid var(--line2)}
 .v-head span{flex:1;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-weight:600}
 .v-head button{width:26px;height:26px;border-radius:7px;color:var(--mut)}
@@ -121,6 +173,13 @@ b{font-weight:650}
 #localV{position:absolute;right:6px;bottom:6px;width:32%;height:auto;aspect-ratio:4/3;object-fit:cover;border-radius:7px;border:1.5px solid rgba(255,255,255,.75);background:#2c3e48;transform:scaleX(-1)}
 #localV.back{transform:none}
 #unmuteBtn{position:absolute;left:50%;top:50%;transform:translate(-50%,-50%);background:var(--paper);color:var(--ink);font-weight:650;border-radius:9px;padding:8px 14px;box-shadow:0 4px 12px rgba(0,0,0,.2)}
+/* 여러 학생: 크게 보는 학생 말고는 작은 칸. 카메라를 끈 필기용 기기는 소리만 나게 숨겨 둬요 */
+#vTiles{position:relative;display:flex;gap:4px;padding:4px 4px 0;overflow-x:auto;background:#203039}
+#vTiles.none{height:0;padding:0;overflow:hidden}
+.v-tile{position:relative;flex:0 0 31%;min-width:64px;aspect-ratio:4/3;border-radius:6px;overflow:hidden;background:#2c3e48}
+.v-tile video{width:100%;height:100%;object-fit:cover;display:block}
+.v-tile span{position:absolute;left:0;right:0;bottom:0;padding:1px 4px;background:rgba(27,42,51,.62);color:#fff;font-size:10.5px;line-height:1.4;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.v-tile.sound-only{position:absolute;width:1px;height:1px;min-width:0;opacity:0;pointer-events:none}
 .v-ctl{display:flex;gap:4px;padding:6px}
 .v-ctl button{flex:1;padding:6px 2px;border-radius:8px;background:var(--soft);font-size:12px;font-weight:600;color:var(--ink)}
 .v-ctl button:hover{background:#dfecf2}
@@ -190,11 +249,15 @@ body.dlg-open::after{content:"";position:fixed;inset:0;background:rgba(27,42,51,
   #video.v-m{width:150px}#video.v-l{width:min(300px,80vw)}#video.v-s{width:110px}
   .v-ctl button{font-size:11px}
 }
-/* 선생님 보조 화면(PC): 보기만 */
+/* 선생님 보조 화면: 카메라·마이크는 방을 연 기기 것을 써요. 쓰기를 받아 주기 전(view-only)에는 도구를 감춰요 */
+.pen-row{display:flex;align-items:center;gap:8px;margin:10px 0;font-size:14px;color:var(--mut)}
+.pen-row[hidden]{display:none}
+.pen-row input{width:18px;height:18px;accent-color:var(--acc)}
 .role-v{grid-column:1/-1;background:#f6fafb}
 .role-v b{font-size:14px}
-body.is-v #tools .tool-group:not(:last-child),body.is-v #bookBtn,body.is-v #addPage,body.is-v #swapBtn,body.is-v .v-ctl,body.is-v #localV,body.is-v #pasteBtn{display:none!important}
-body.is-v #tools{min-height:0}
+body.is-v .v-ctl,body.is-v #localV{display:none!important}
+body.view-only #tools .tool-group:not(:last-child),body.view-only #bookBtn,body.view-only #addPage,body.view-only #swapBtn,body.view-only #pasteBtn{display:none!important}
+body.view-only #tools{min-height:0}
 #followBtn.off{background:var(--paper);border-color:var(--line);color:var(--mut)}
 #askBtn{background:#f3efff;border-color:#ddd2fb;color:#5a3fc0}
 #askBtn.on{background:#7a5af0;border-color:#7a5af0;color:#fff}
