@@ -304,31 +304,42 @@ function distSeg(px, py, ax, ay, bx, by) {
   return Math.sqrt(x * x + y * y);
 }
 
-export function strokeHit(s, x, y, r) {
+// 두 선분 사이의 거리 (엇갈리면 0)
+function segGap(ax, ay, bx, by, cx, cy, dx, dy) {
+  const side = (px, py, qx, qy, x, y) => (qx - px) * (y - py) - (qy - py) * (x - px);
+  if (side(ax, ay, bx, by, cx, cy) * side(ax, ay, bx, by, dx, dy) < 0 && side(cx, cy, dx, dy, ax, ay) * side(cx, cy, dx, dy, bx, by) < 0) return 0;
+  return Math.min(distSeg(ax, ay, cx, cy, dx, dy), distSeg(bx, by, cx, cy, dx, dy), distSeg(cx, cy, ax, ay, bx, by), distSeg(dx, dy, ax, ay, bx, by));
+}
+
+// px, py: 지우개가 바로 전에 있던 자리. 빨리 움직여도 그 사이를 빠뜨리지 않게 지나온 길 전체로 판정해요
+export function strokeHit(s, x, y, r, px = x, py = y) {
   const pts = s.pts, rr = r + s.size / 2;
-  if (pts.length === 1) return Math.hypot(pts[0][0] - x, pts[0][1] - y) <= rr;
+  if (pts.length === 1) return distSeg(pts[0][0], pts[0][1], px, py, x, y) <= rr;
   for (let i = 1; i < pts.length; i++) {
-    if (distSeg(x, y, pts[i - 1][0], pts[i - 1][1], pts[i][0], pts[i][1]) <= rr) return true;
+    if (segGap(px, py, x, y, pts[i - 1][0], pts[i - 1][1], pts[i][0], pts[i][1]) <= rr) return true;
   }
   return false;
 }
 
 // 부분 지우개: 반경 안의 부분을 잘라 남은 조각들을 반환. 안 닿으면 null
-export function splitStroke(s, x, y, r) {
+export function splitStroke(s, x, y, r, px = x, py = y) {
   const rr = r + s.size * 0.35;
-  // 점 간격이 넓으면 촘촘하게 채워서 판정
+  const inside = (p) => distSeg(p[0], p[1], px, py, x, y) <= rr;
+  // 지우개가 닿은 구간만 촘촘하게 채워서 판정하고, 채운 점은 잘린 자리의 것만 남겨요
   const dense = [];
-  const step = Math.max(1, r / 2);
+  const step = Math.max(0.25, rr / 4);
   for (let i = 0; i < s.pts.length; i++) {
     const p = s.pts[i];
     if (i > 0) {
       const q = s.pts[i - 1];
-      const d = Math.hypot(p[0] - q[0], p[1] - q[1]);
-      const n = Math.floor(d / step);
-      for (let k = 1; k < n; k++) {
+      const n = segGap(px, py, x, y, q[0], q[1], p[0], p[1]) <= rr ? Math.max(1, Math.ceil(Math.hypot(p[0] - q[0], p[1] - q[1]) / step)) : 1;
+      const fill = [];
+      for (let k = 0; k <= n; k++) {
         const t = k / n;
-        dense.push([round2(q[0] + (p[0] - q[0]) * t), round2(q[1] + (p[1] - q[1]) * t), q[2] + (p[2] - q[2]) * t]);
+        fill.push([round2(q[0] + (p[0] - q[0]) * t), round2(q[1] + (p[1] - q[1]) * t), q[2] + (p[2] - q[2]) * t]);
       }
+      const cut = fill.map(inside);
+      for (let k = 1; k < n; k++) if (cut[k] || cut[k - 1] || cut[k + 1]) dense.push(fill[k]);
     }
     dense.push(p.slice());
   }
@@ -336,7 +347,7 @@ export function splitStroke(s, x, y, r) {
   const runs = [];
   let cur = [];
   for (const p of dense) {
-    if (Math.hypot(p[0] - x, p[1] - y) <= rr) {
+    if (inside(p)) {
       hit = true;
       if (cur.length) { runs.push(cur); cur = []; }
     } else cur.push(p);
@@ -718,4 +729,143 @@ export function parseRange(text, max) {
     for (let i = a; i <= b; i++) if (!seen.has(i)) { seen.add(i); out.push(i); }
   }
   return out;
+}
+
+// ---------- 모든 기기의 화면(노트·쪽·위치·확대) 맞추기 ----------
+// 화면 크기가 달라도 같은 곳을 보도록, 폭에 맞춘 크기를 1로 친 배율(r)과 쪽 안의 자리로 주고받아요.
+//  view { nb, p, i(지금 쪽), a(화면 맨 위에 걸친 쪽), y(그 쪽에서 화면 맨 위 자리), x(화면 가운데의 가로 자리), r, id }
+export const ZOOM_MIN = 0.12, ZOOM_MAX = 8;
+const TOP = -14;   // 쪽을 넘겼을 때 쪽 위에 남기는 틈
+export function fitZoom(W) { const pad = W < 600 ? 8 : 28; return Math.max(ZOOM_MIN, Math.min(2, (W - pad * 2) / PAGE_W)); }
+export function camToView(cam, W, lay) {
+  let k = lay.findIndex((l) => l.y + l.p.h > cam.y); if (k < 0) k = lay.length - 1;
+  return { a: lay[k].p.id, y: round2(cam.y - lay[k].y), x: round2(cam.x + W / cam.z / 2), r: Math.round(cam.z / fitZoom(W) * 1e5) / 1e5 };
+}
+// 그 쪽이 아직 없으면 null
+export function viewToCam(v, W, lay) {
+  const l = lay.find((q) => q.p.id === v.a); if (!l) return null;
+  const z = Math.min(ZOOM_MAX, Math.max(ZOOM_MIN, v.r * fitZoom(W)));
+  return { x: v.x - W / z / 2, y: l.y + v.y, z };
+}
+export function pageView(nb, pages, i, prev) {
+  i = Math.max(0, Math.min(pages.length - 1, i | 0));
+  return { nb, p: pages[i].id, i, a: pages[i].id, y: TOP, x: prev ? prev.x : PAGE_W / 2, r: prev ? prev.r : 1 };
+}
+// 받은 메시지를 확인하고 필요한 것만 남김. 옛 앱은 쪽만 보내요(a가 없음)
+export function cleanView(m) {
+  if (!m || (m.nb !== 't' && m.nb !== 's') || typeof m.p !== 'string') return null;
+  const v = { nb: m.nb, p: m.p, i: Math.max(0, m.i | 0) };
+  if (typeof m.id === 'string') v.id = m.id.slice(0, 40);
+  for (const k of ['sw', 'bg', 'fix', 'focus']) if (m[k]) v[k] = 1;
+  if (m.a === undefined) return { ...v, old: 1 };
+  if (typeof m.a !== 'string' || ![m.x, m.y, m.r].every(Number.isFinite) || !(m.r > 0)) return null;
+  return { ...v, a: m.a, x: Math.min(1e5, Math.max(-1e5, m.x)), y: Math.min(1e6, Math.max(-1e6, m.y)), r: Math.min(100, Math.max(0.01, m.r)) };
+}
+
+// 방을 연 기기(host)가 순서를 정해요. 다른 기기는 넘긴 것을 host에 보내고, host는 받은 차례대로 보낸 기기까지 포함해
+// 모두에게 돌려줘요. 내가 넘긴 것이 돌아오기 전에 온 것은 내 것보다 앞선 것이라 건너뛰어요.
+// 그래서 동시에 넘겨도 모든 기기가 같은 곳에서 멈추고, 따라 움직인 것은 다시 보내지 않아서 돌고 돌지 않아요.
+// o: { host, now, later(fn,ms), linked(), send(v, from), reply(from, v), pages(nb), show(nb, v), goNb(nb), busy(), idle(), save() }
+export class ViewSync {
+  constructor(o) {
+    this.o = o; this.me = uid(8); this.n = 0; this.echo = true;
+    this.views = { t: null, s: null }; this.last = null;
+    this.out = new Set(); this.outAt = -1e9; this.outT = 0; this.tab = null;   // 아직 안 보낸 내 넘김
+    this.wait = {}; this.skip = {};                                           // 돌아오길 기다리는 내 넘김 / 그동안 건너뛴 것
+    this.held = {}; this.want = null; this.penAt = -1e9; this.tickT = 0;      // 쓰는 중이라 미뤄 둔 것 / 옮겨 갈 노트
+  }
+  load(d) {
+    for (const nb of ['t', 's']) { const v = cleanView(d && d[nb]); if (v && !v.old) this.views[nb] = v; }
+    if (d && this.views[d.last]) this.last = d.last;
+    this.fixPages();
+  }
+  dump() { return { t: this.views.t, s: this.views.s, last: this.last }; }
+  known(v) { return this.o.pages(v.nb).some((p) => p.id === v.a); }
+  // host는 두 노트의 자리를 늘 갖고 있어요. 보던 쪽이 지워졌으면 그 차례의 쪽으로
+  fixPages() {
+    for (const nb of ['t', 's']) {
+      const v = this.views[nb];
+      if (v ? !this.known(v) : this.o.host) {
+        this.views[nb] = pageView(nb, this.o.pages(nb), v ? v.i : 0, v);
+        if (v) this.hold(nb);
+      }
+    }
+  }
+  docChanged() { this.fixPages(); this.settle(); }
+  // 이 기기에서 넘기거나 움직이거나 확대·축소함. tab: 노트를 바꿈
+  local(v, tab = false) {
+    const nb = v.nb;
+    this.views[nb] = v; this.last = nb; delete this.held[nb]; delete this.skip[nb]; this.want = null; this.o.save();
+    if (!this.o.linked()) return;
+    this.out.delete(nb); this.out.add(nb); if (tab) this.tab = nb;
+    const left = this.outAt + 70 - this.o.now();
+    if (left <= 0) this.flush(); else if (!this.outT) this.outT = this.o.later(() => { this.outT = 0; this.flush(); }, left);
+  }
+  flush() {
+    const list = [...this.out], tab = this.tab; this.out.clear(); this.tab = null;
+    if (!list.length || !this.o.linked()) return;
+    this.outAt = this.o.now();
+    for (const nb of list) {
+      const v = { ...this.views[nb], id: this.me + ':' + (++this.n) }; delete v.sw; if (tab === nb) v.sw = 1;
+      this.views[nb] = v;
+      if (!this.o.host && this.echo) this.wait[nb] = { id: v.id, at: this.o.now() };
+      this.o.send(v, null);
+    }
+    this.tick();
+  }
+  // from: host에서 이 메시지를 보낸 연결
+  receive(v, from = null) {
+    if (!v) return;
+    const nb = v.nb;
+    if (v.focus) { this.focus(nb); return; }
+    if (v.old) {   // 옛 앱: 쪽이 바뀌었을 때만 넘긴 것으로 봐요
+      const cur = this.views[nb], i = this.o.pages(nb).findIndex((p) => p.id === v.p);
+      if (i < 0 || (cur && cur.p === v.p)) return;
+      v = { ...pageView(nb, this.o.pages(nb), i, cur), id: v.id };
+    }
+    if (this.o.host) {
+      this.flush();   // 내가 먼저 넘긴 것부터
+      if (!this.known(v)) { this.o.reply(from, { ...this.views[nb], id: v.id, fix: 1 }); return; }
+      delete v.bg; delete v.fix;
+      this.o.send(v, from); this.take(v, true); return;
+    }
+    const w = this.wait[nb], mine = !!v.id && v.id.startsWith(this.me + ':');
+    if (w && v.id === w.id) { delete this.wait[nb]; delete this.skip[nb]; if (!v.fix) return; }
+    else if (w || this.out.has(nb)) { if (!mine) this.skip[nb] = v; return; }
+    // 다른 노트에서 내가 넘긴 것이 아직 안 돌아왔으면 내 것이 나중이라, 보던 노트는 바꾸지 않아요
+    this.take(v, !v.bg && !v.fix && !this.out.size && !Object.keys(this.wait).length);
+  }
+  take(v, sw) {
+    const nb = v.nb, now = v.sw;
+    v = { ...v }; for (const k of ['sw', 'bg', 'fix']) delete v[k];
+    this.views[nb] = v; this.fixPages();   // 넘기는 사이 지워진 쪽이면 그 차례의 쪽으로
+    if (sw) { this.last = nb; this.want = { nb, now: !!now, at: this.o.now() }; }
+    this.o.save(); this.hold(nb); this.settle();
+  }
+  hold(nb) { if (this.views[nb] && this.held[nb] === undefined) this.held[nb] = this.o.now(); }
+  // 상대가 나란히 보기에서 다른 노트를 만지기 시작함: 이 기기가 쉬고 있을 때만 그 노트로
+  focus(nb) { if (this.out.size || Object.keys(this.wait).length || (this.want && this.want.now)) return; this.want = { nb, now: false, at: this.o.now() }; this.settle(); }
+  released(wrote) { if (wrote) this.penAt = this.o.now(); this.settle(); }
+  // 미뤄 둔 것을 보여 줌. 쓰는 중에는 절대 움직이지 않고, 획과 획 사이에는 조금 기다려요 (오래 미뤘으면 펜을 떼자마자)
+  settle() {
+    const now = this.o.now(), ready = (at) => now - this.penAt >= 350 || now - at >= 1500;
+    if (!this.o.busy()) {
+      const w = this.want;
+      if (w && (w.now ? ready(w.at) : this.o.idle()) && this.o.goNb(w.nb) !== false && this.want === w) this.want = null;
+      for (const nb of Object.keys(this.held)) if (ready(this.held[nb]) && this.o.show(nb, this.views[nb])) delete this.held[nb];
+    }
+    this.tick();
+  }
+  tick() {
+    if (this.tickT || !(this.want || Object.keys(this.held).length || Object.keys(this.wait).length)) return;
+    this.tickT = this.o.later(() => {
+      this.tickT = 0;
+      for (const nb of Object.keys(this.wait)) if (this.o.now() - this.wait[nb].at > 3000) {
+        const v = this.skip[nb]; delete this.wait[nb]; delete this.skip[nb]; if (v) this.take(v, false);
+      }
+      this.settle();
+    }, 80);
+  }
+  // 연결이 끊김: 내가 보낸 것은 더 기다리지 않고, 다시 이어지면 host의 화면에 맞춰요
+  clear() { this.wait = {}; this.skip = {}; this.out.clear(); this.tab = null; }
 }

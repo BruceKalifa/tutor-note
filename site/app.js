@@ -25,15 +25,14 @@ const S = {
   hl: LS.get('hl', { color: '#ffe066', size: 22 }),
   eraser: LS.get('eraser', { mode: 'stroke', size: 18 }),
   opt: LS.get('opt', { stylusOnly: false, autoStylus: true, snap: true }),
-  stylusSeen: false, penDownAt: 0, penUpAt: 0,
+  stylusSeen: false, penDownAt: 0, penUpAt: 0, cut: null,
   undo: [], redo: [], clip: null,
-  boards: [], active: null, split: false, showNb: null, lastPage: {}, hwMode: false,
-  hideCorr: false, badge: {}, peerView: null, lastView: null,
-  lead: false, leadKey: '',          // 학생 화면 같이 넘기기: 켜졌는지 / (학생) 마지막으로 따라간 쪽
-  vFollow: true, vViews: {}, vSound: false, vkey: '', askOn: false, askWho: '',
+  boards: [], active: null, split: false, showNb: null, hwMode: false,
+  hideCorr: false, badge: {},
+  vSound: false, vkey: '', askOn: false, askWho: '',
   vWrite: false,                     // 보조 화면: 수업을 연 기기가 쓰기를 받아 주는지
-  second: false, own: false,         // 학생: 필기만 하는 둘째 기기인지 / 내 다른 기기가 함께 들어와 있는지
-  wrote: false, inputAt: -1e9, following: false, docAt: 0, openAt: 0, sess: '', baseHist: '',
+  second: false,                     // 학생: 필기만 하는 둘째 기기인지
+  inputAt: -1e9, docAt: 0, openAt: 0, sess: '', baseHist: '',
   connected: false, fresh: false, mats: null,
   dev: LS.get('dev', '') || (() => { const d = C.uid(10); LS.set('dev', d); return d; })(),
   penHoverAt: 0, penBtnAt: 0,
@@ -117,8 +116,10 @@ function saveNow() {
   clearTimeout(saveTimer); saveSince = 0;
   if (!S.doc || !S.role) return;
   // at은 노트가 마지막으로 바뀐 때예요 (저장한 때가 아니라). 기기를 바꿔 열 때 더 새 노트를 고르는 데 써요
-  const numbered = S.role !== 't';
-  return DB.put('docs', S.role + ':' + S.room, { doc: S.doc, at: S.docAt, log: numbered ? Net.log : undefined, seq: numbered ? Net.seq : undefined });
+  const numbered = S.role !== 't', doc = S.doc, acks = { ...S.doc.acks };
+  return DB.put('docs', S.role + ':' + S.room, { doc: S.doc, at: S.docAt, log: numbered ? Net.log : undefined, seq: numbered ? Net.seq : undefined })
+    // 저장이 막힌 브라우저(시크릿 창 등)에서는 기다려도 저장되지 않으니 받은 것으로 쳐요
+    .then((ok) => { if (S.doc === doc && (ok !== null || !DB.db)) for (const k of Object.keys(acks)) Net.kept[k] = Math.max(Net.kept[k] || 0, acks[k]); });
 }
 function scheduleSave() {
   clearTimeout(saveTimer);
@@ -324,9 +325,10 @@ function applyAny(nb, op, remote) {
   part = part && opAreas(nb, op, areas);
   for (const b of S.boards) if (b.nb === nb) {
     if (part) for (const [pid, a] of areas) b.areas.push({ pid, ...a });
-    else { b.layout(); if (b.W) b.clampCam(); b.dirtyBase = true; }
+    else b.relayout();
     b.checkSel();
   }
+  if (!part) Sync.docChanged();
   if (remote) {
     const removedLive = [];
     (function walk(o) { if (o.k === 'batch') o.ops.forEach(walk); else if (o.k === 'add') o.s.forEach((s) => removedLive.push(s.id)); })(op);
@@ -339,7 +341,7 @@ function applyAny(nb, op, remote) {
   updatePageBar();
 }
 function doOp(nb, op, inv) {
-  S.fresh = false; wroteHere(); if (nb === 's' && op.k === 'add') Hw.inked = true;
+  S.fresh = false; if (nb === 's' && op.k === 'add') Hw.inked = true;
   applyAny(nb, op, false);
   Net.send({ t: 'op', nb, op });
   if (inv) { S.undo.push({ nb, op, inv }); if (S.undo.length > 300) S.undo.shift(); S.redo = []; }
@@ -582,16 +584,40 @@ class Board {
   }
   setLabel() { $('.label', this.el).textContent = nbName(this.nb); $('.label', this.el).hidden = !S.split; }
   get pages() { return S.doc.nb[this.nb].pages; }
-  // 화면 나누기가 바뀌면 폭에 다시 맞추되, 보던 쪽은 그대로
-  refit() { const i = this.W ? this.currentIndex() : S.lastPage[this.nb] || 0; this.fitted = false; this.resize(); if (this.W && i) this.goPage(i); }
-  destroy() { S.lastPage[this.nb] = this.W ? this.currentIndex() : 0; this.ro.disconnect(); this.el.remove(); clearTimeout(this.hiresT); this.hiresGen = (this.hiresGen || 0) + 1; for (const k of [...hires.keys()]) if (k.startsWith(this.nb + ':')) freeHires(k); }
+  // 화면 나누기가 바뀌면 폭에 다시 맞추되, 보던 자리와 확대는 그대로
+  // 쓰는 중에는 움직이지 않아요 (폭이 바뀌었으면 resize가 미뤄 뒀다가 펜을 떼면 맞춰요)
+  refit() { if (!busyBoards()) this.fitted = false; this.resize(); }
+  destroy() { if (canEdit(this.nb)) { this.commitActive(); this.endErase(); } this.ro.disconnect(); this.el.remove(); clearTimeout(this.hiresT); this.hiresGen = (this.hiresGen || 0) + 1; for (const k of [...hires.keys()]) if (k.startsWith(this.nb + ':')) freeHires(k); }
   layout() {
     let y = 0;
     this.lay = this.pages.map((p) => { const r = { p, y }; y += p.h + C.PAGE_GAP; return r; });
     this.totalH = y;
   }
+  // 쪽이 늘거나 줄었을 때: 보던 쪽이 화면에서 밀려나지 않게 자리를 맞춤
+  relayout() {
+    const v = this.W ? this.view() : null, k = v ? this.lay.findIndex((l) => l.p.id === v.a) : 0, y0 = this.cam.y;
+    // 쓰는 중이면 쓰고 있는 쪽이 펜 밑에서 움직이지 않게 하고, 함께 보는 자리는 펜을 뗀 뒤에 맞춰요
+    const on = this.active || this.erase || this.lasso || (this.drag && this.sel), at = on && this.layOf(on.pid);
+    this.layout();
+    const to = at && this.layOf(on.pid);
+    if (to) { this.cam.y += to.y - at.y; Sync.hold(this.nb); }
+    else if (v) {
+      const l = this.layOf(v.a);
+      this.cam.y = l ? l.y + v.y : this.lay[Math.min(k, this.lay.length - 1)].y - 12 / this.cam.z;
+      this.clampCam();
+      const d = this.cam.y - y0; if (this.pan) this.pan.y += d; if (this.gesture) this.gesture.w.y += d;
+    }
+    this.dirtyBase = true;
+  }
+  // 지금 보는 자리 (모든 기기가 함께 쓰는 꼴. core.js의 ViewSync)
+  view() { const i = this.currentIndex(); return { nb: this.nb, p: this.lay[i].p.id, i, ...C.camToView(this.cam, this.W, this.lay) }; }
+  // 함께 보는 자리로 옮김. 그 쪽이 아직 없으면 false
+  showView(v) {
+    const cam = C.viewToCam(v, this.W, this.lay); if (!cam) return false;
+    this.cam = cam; this.pin = v.p; this.camChanged(false); return true;
+  }
   resize() {
-    const r = this.el.getBoundingClientRect();
+    const r = this.el.getBoundingClientRect(), W0 = this.W, seen = Sync.views[this.nb] || (W0 && this.lay.length ? this.view() : null);
     this.W = r.width; this.H = r.height;
     // 고해상도 화면은 3배까지 (캔버스가 너무 커지면 메모리 한도 안으로 줄임)
     let dpr = Math.min(window.devicePixelRatio || 1, 3);
@@ -599,7 +625,10 @@ class Board {
     if (area * dpr * dpr > 9e6) dpr = Math.max(1, Math.sqrt(9e6 / area));
     this.dpr = dpr;
     for (const c of [this.cv, this.base]) { c.width = Math.round(this.W * this.dpr); c.height = Math.round(this.H * this.dpr); }
-    if (!this.fitted && this.W > 0) { this.fit(); this.fitted = true; }
+    if (this.W > 0 && (!this.fitted || Math.abs(this.W - W0) > 0.5)) {
+      if (this.fitted && busyBoards()) Sync.hold(this.nb);
+      else { this.fit(); this.fitted = true; if (seen && !this.showView(seen)) Sync.hold(this.nb); }
+    }
     this.dirtyBase = true; this.scheduleHires();
   }
   scheduleHires() { clearTimeout(this.hiresT); this.hiresT = setTimeout(() => this.updateHires(), 280); }
@@ -639,9 +668,8 @@ class Board {
     }
   }
   fit() {
-    const pad = this.W < 600 ? 8 : 28;
-    this.cam.z = Math.min(2, (this.W - pad * 2) / C.PAGE_W);
-    this.cam.x = -pad / this.cam.z; this.cam.y = -12 / this.cam.z;
+    this.cam.z = C.fitZoom(this.W);
+    this.cam.x = C.PAGE_W / 2 - this.W / this.cam.z / 2; this.cam.y = -12 / this.cam.z;
   }
   clampCam() {
     const z = this.cam.z, vw = this.W / z, vh = this.H / z;
@@ -654,6 +682,9 @@ class Board {
   layOf(pid) { return this.lay.find((l) => l.p.id === pid); }
   local(w, pid) { const l = this.layOf(pid); return l ? { x: w.x, y: w.y - l.y } : null; }
   currentIndex() {
+    // 함께 보는 중이면 화면 크기가 달라도 모두 같은 쪽 번호를 봐요 (그 쪽이 조금이라도 보일 때)
+    const pin = this.pin ? this.lay.findIndex((l) => l.p.id === this.pin) : -1;
+    if (pin >= 0 && this.lay[pin].y < this.cam.y + this.H / this.cam.z && this.lay[pin].y + this.lay[pin].p.h > this.cam.y) return pin;
     // 가로 PDF·사진처럼 낮은 쪽은 한 화면에 여러 장 보여요. 이때는 다 보이는 첫 쪽이 지금 쪽이에요 (가운데로 재면 쪽을 건너뛰어요)
     const full = this.lay.findIndex((l) => l.y >= this.cam.y && l.y + l.p.h <= this.cam.y + this.H / this.cam.z);
     if (full >= 0) return full;
@@ -666,9 +697,10 @@ class Board {
     i = Math.max(0, Math.min(this.lay.length - 1, i));
     this.cam.y = this.lay[i].y - 12 / this.cam.z; this.camChanged();
   }
-  camChanged() { this.clampCam(); this.dirtyBase = true; updatePageBar(); sendView(); this.scheduleHires(); }
+  // mine: 이 기기에서 움직인 것. 다른 기기도 모두 따라와요 (따라 움직인 것은 다시 보내지 않아요)
+  camChanged(mine = true) { this.clampCam(); this.dirtyBase = true; if (mine) { this.pin = null; if (S.boards.includes(this)) Sync.local(this.view()); } updatePageBar(); this.scheduleHires(); }
   zoomAt(sx, sy, nz) {
-    nz = Math.min(8, Math.max(0.12, nz));
+    nz = Math.min(C.ZOOM_MAX, Math.max(C.ZOOM_MIN, nz));
     const w = this.toWorld(sx, sy);
     this.cam.z = nz; this.cam.x = w.x - sx / nz; this.cam.y = w.y - sy / nz;
     this.camChanged();
@@ -800,7 +832,7 @@ class Board {
     // 지우개 커서
     if (this.hover && (S.tool === 'eraser' || this.erase)) {
       c.setTransform(d, 0, 0, d, 0, 0);
-      c.strokeStyle = '#5d7380'; c.lineWidth = 1.2; c.beginPath(); c.arc(this.hover.sx, this.hover.sy, S.eraser.size * z, 0, 7); c.stroke();
+      c.strokeStyle = '#5d7380'; c.lineWidth = 1.2; c.beginPath(); c.arc(this.hover.sx, this.hover.sy, this.eraserScreenR(), 0, 7); c.stroke();
     }
     c.restore();
     this.dirty = this.laser.length > 0;
@@ -829,8 +861,8 @@ class Board {
     const cv = this.cv;
     cv.addEventListener('pointerdown', (e) => this.down(e));
     cv.addEventListener('pointermove', (e) => this.move(e));
-    cv.addEventListener('pointerup', (e) => this.up(e));
-    cv.addEventListener('pointercancel', (e) => this.up(e, true));
+    cv.addEventListener('pointerup', (e) => { const wrote = writing(this); this.up(e); Sync.released(wrote); });
+    cv.addEventListener('pointercancel', (e) => { const wrote = writing(this); this.up(e, true); Sync.released(wrote); });
     cv.addEventListener('pointerleave', () => { if (this.hover) { this.hover = null; this.dirty = true; } });
     cv.addEventListener('contextmenu', (e) => e.preventDefault());
     // iOS: 돋보기/스크롤/스크리블 막기
@@ -842,8 +874,9 @@ class Board {
       else { const k = e.deltaMode === 1 ? 30 : 1; this.cam.x += (e.shiftKey ? e.deltaY : e.deltaX) * k / this.cam.z; this.cam.y += (e.shiftKey ? 0 : e.deltaY) * k / this.cam.z; this.camChanged(); }
     }, { passive: false });
   }
-  setActiveBoard() { if (S.active !== this) { S.active = this; renderTabs(); updatePageBar(); sendView(); } }
+  setActiveBoard() { if (S.active !== this) { S.active = this; renderTabs(); updatePageBar(); sendFocus(this); } }
   down(e) {
+    const f = document.activeElement; if (f && f.tagName === 'INPUT') f.blur();   // 글자 칸을 고른 채로 남으면 화면을 따라가지 않아요
     this.setActiveBoard();
     closePop();
     const pos = this.evPos(e);
@@ -863,7 +896,7 @@ class Board {
     let tool = S.tool;
     // S펜 버튼. 안드로이드 앱은 MainActivity가 버튼 신호를 '지우개 끝'(32)으로 바꿔 줘요.
     // 크롬은 펜이 닿아 있는 동안 버튼을 안 알려 줘서, 웹에서는 닿기 직전(떠 있을 때) 버튼이 눌려 있었는지로 알아내요
-    if (e.pointerType === 'pen' && (e.button === 5 || (e.buttons & 32) || e.button === 2 || (e.buttons & 2) || performance.now() - S.penBtnAt < 250)) tool = 'eraser';
+    if (e.pointerType === 'pen' && (e.button === 5 || (e.buttons & 32) || e.button === 2 || (e.buttons & 2) || performance.now() - S.penBtnAt < 250)) { tool = 'eraser'; dropCut(); }
     this.cv.setPointerCapture(e.pointerId);
     this.startTool(tool, e, pos);
   }
@@ -879,8 +912,8 @@ class Board {
       this.touchToolStart = now;
       return;
     }
-    // 두 번째 손가락: 막 시작한 획은 취소하고 확대/이동
-    if (this.active && this.active.touch) this.cancelActive();
+    // 두 번째 손가락: 막 시작한 획만 취소하고 확대/이동. 이미 쓴 획은 그대로 남겨요
+    if (this.active && this.active.touch) { if (this.justBegan()) this.cancelActive(); else this.commitActive(); }
     this.pan = null;   // 보기만 하는 노트에서 첫 손가락이 시작한 끌기. 남겨 두면 손을 떼도 '끄는 중'으로 남아요
     if (this.lasso) { this.lasso = null; this.dirty = true; }
     if (this.erase) this.endErase();
@@ -891,14 +924,18 @@ class Board {
     const pts = [...this.touches.values()];
     const c = pts.reduce((a, p) => ({ x: a.x + p.sx / pts.length, y: a.y + p.sy / pts.length }), { x: 0, y: 0 });
     const dist = pts.length > 1 ? Math.hypot(pts[0].sx - pts[1].sx, pts[0].sy - pts[1].sy) : 0;
-    const g = this.gesture;
-    this.gesture = { c, dist, z: this.cam.z, w: this.toWorld(c.x, c.y), t0: g ? g.t0 : performance.now(), max: Math.max(g ? g.max : 0, pts.length), moved: g ? g.moved : false };
+    this.gesture = { c, dist, z: this.cam.z, w: this.toWorld(c.x, c.y) };
   }
   startPan(e, pos) {
     this.cv.setPointerCapture(e.pointerId);
     this.pan = { sx: pos.sx, sy: pos.sy, x: this.cam.x, y: this.cam.y, id: e.pointerId };
   }
   startTool(tool, e, pos, touch = false) {
+    // 펜을 뗐다는 신호를 놓쳤으면 쓰던 획부터 남겨요
+    for (const b of S.boards) {
+      if (touch && b !== this && ((b.active && b.active.touch) || (b.erase && b.erase.touch))) continue;   // 손가락으로 쓰는 중에 손바닥이 옆 노트에 닿은 것
+      b.commitActive(); b.endErase();
+    }
     const w = this.toWorld(pos.sx, pos.sy);
     if (tool === 'hand') return this.startPan(e, pos);
     const l = this.pageAtY(w.y);
@@ -918,14 +955,14 @@ class Board {
         size: isHl ? S.hl.size : S.pen.size, style: isHl ? undefined : S.pen.style, sim: sim || undefined,
         pts: [[C.round2(w.x), C.round2(w.y - l.y), pr]],
       };
-      this.active = { pid: l.p.id, s, ptr: e.pointerId, touch, sent: 0, still: { sx: pos.sx, sy: pos.sy, t: performance.now() }, snapped: null };
+      this.active = { pid: l.p.id, s, ptr: e.pointerId, touch, sent: 0, t0: performance.now(), still: { sx: pos.sx, sy: pos.sy, t: performance.now() }, snapped: null };
       this.armHold();
       this.dirty = true;
       return;
     }
     if (tool === 'eraser') {
       if (!l) return;
-      this.erase = { pid: l.p.id, ptr: e.pointerId, orig: new Map(), created: new Set(), touch };
+      this.erase = { pid: l.p.id, ptr: e.pointerId, orig: new Map(), created: new Set(), touch, last: null };
       this.hover = pos;
       this.eraseAt(w);
       return;
@@ -967,7 +1004,7 @@ class Board {
   }
   move(e) {
     const pos = this.evPos(e);
-    if (e.pointerType === 'pen' && S.penDownAt <= S.penUpAt) { S.penHoverAt = performance.now(); S.penBtnAt = e.buttons ? S.penHoverAt : 0; }
+    if (e.pointerType === 'pen' && S.penDownAt <= S.penUpAt) { S.penHoverAt = performance.now(); S.penBtnAt = e.buttons && !(e.pressure > 0) ? S.penHoverAt : 0; }   // 눌린 힘이 있으면 버튼이 아니라 펜촉이 닿은 거예요
     if (e.pointerType !== 'touch') {
       const show = S.tool === 'eraser' || this.erase;
       if (show) { this.hover = pos; this.dirty = true; }
@@ -1043,7 +1080,6 @@ class Board {
     const c = pts.reduce((a, p) => ({ x: a.x + p.sx / pts.length, y: a.y + p.sy / pts.length }), { x: 0, y: 0 });
     let z = g.z;
     if (pts.length > 1 && g.dist > 0) z = Math.min(8, Math.max(0.12, g.z * Math.hypot(pts[0].sx - pts[1].sx, pts[0].sy - pts[1].sy) / g.dist));
-    if (Math.hypot(c.x - g.c.x, c.y - g.c.y) > 8 || Math.abs(z / g.z - 1) > 0.04) g.moved = true;
     this.cam.z = z; this.cam.x = g.w.x - c.x / z; this.cam.y = g.w.y - c.y / z;
     this.camChanged();
   }
@@ -1052,10 +1088,8 @@ class Board {
     if (e.pointerType === 'touch' && this.touches.has(e.pointerId)) {
       this.touches.delete(e.pointerId);
       if (this.gesture) {
-        if (this.touches.size === 0) {
-          const g = this.gesture; this.gesture = null;
-          if (!g.moved && performance.now() - g.t0 < 350) { if (g.max === 2) { undo(); toast('실행 취소', 900); } else if (g.max >= 3) { redo(); toast('다시 실행', 900); } }
-        } else this.startGesture();
+        // 여러 손가락 탭으로 실행 취소하던 기능은 없앴어요. 손바닥이 두 군데 닿아도 탭으로 보여서 필기가 되돌아갔어요
+        if (this.touches.size === 0) this.gesture = null; else this.startGesture();
         return;
       }
     }
@@ -1067,14 +1101,23 @@ class Board {
     }
     if (this.active && this.active.ptr === e.pointerId) {
       clearTimeout(this.holdT);
-      if (cancel) return this.cancelActive();
-      const a = this.active; this.active = null; this.pred = null;
+      const a = this.active;
+      if (cancel) {
+        // 손바닥으로 판정돼 끊긴 손가락 획은 버리고, 펜 획은 끊겨도 남겨요
+        if (a.touch && (S.stylusSeen || this.justBegan())) return this.cancelActive();
+        const redo = S.redo;
+        this.commitActive();
+        // 앱은 쓰기 시작하자마자 S펜 버튼이 눌리면 획을 끊고 바로 지우개로 바꿔요. 그때만 dropCut이 이 획을 거둬요
+        if (!a.touch && performance.now() - a.t0 < 400) S.cut = { nb: this.nb, pid: a.pid, id: a.s.id, at: performance.now(), redo };
+        return;
+      }
       // 펜으로 여러 번 문지르면 그 아래 필기를 지움 (굿노트·삼성노트의 문질러 지우기)
-      if (a.s.tool === 'pen' && !a.snapped && S.opt.scratch !== false && C.isScratch(a.s.pts)) {
+      if (a.s.tool === 'pen' && !a.snapped && S.opt.scratchOn === true && C.isScratch(a.s.pts)) {
         const l = this.layOf(a.pid);
         const cand = l ? l.p.strokes.filter((s) => canTouchStroke(this.nb, s)) : [];
         const ids = C.scratchTargets(cand, a.s.pts, a.s.size);
         if (ids.length) {
+          this.active = null; this.pred = null;
           const gone = cand.filter((s) => ids.includes(s.id)).map(C.clone);
           doOp(this.nb, { k: 'del', p: a.pid, ids }, { k: 'add', p: a.pid, s: gone });
           Net.send({ t: 'liveEnd', id: a.s.id }, true);
@@ -1083,13 +1126,7 @@ class Board {
           return;
         }
       }
-      a.s.pts = a.s.pts.map((p) => [p[0], p[1], p[2]]);
-      if (!a.s.shape) delete a.s.shape;
-      if (!a.s.sim) delete a.s.sim;
-      if (a.s.style === undefined) delete a.s.style;
-      doOp(this.nb, { k: 'add', p: a.pid, s: [a.s] }, { k: 'del', p: a.pid, ids: [a.s.id] });
-      Net.send({ t: 'liveEnd', id: a.s.id }, true);
-      this.dirty = true;
+      this.commitActive();
       return;
     }
     if (this.erase && this.erase.ptr === e.pointerId) { this.endErase(); this.hover = e.pointerType === 'touch' ? null : this.hover; return; }
@@ -1111,6 +1148,25 @@ class Board {
       this.dirtyBase = true;
     }
   }
+  // 쓰던 획을 노트에 남김
+  commitActive() {
+    const a = this.active; if (!a) return;
+    clearTimeout(this.holdT);
+    this.active = null; this.pred = null;
+    a.s.pts = a.s.pts.map((p) => [p[0], p[1], p[2]]);
+    if (!a.s.shape) delete a.s.shape;
+    if (!a.s.sim) delete a.s.sim;
+    if (a.s.style === undefined) delete a.s.style;
+    doOp(this.nb, { k: 'add', p: a.pid, s: [a.s] }, { k: 'del', p: a.pid, ids: [a.s.id] });
+    Net.send({ t: 'liveEnd', id: a.s.id }, true);
+    this.dirty = true;
+  }
+  // 두 손가락으로 확대하려다 첫 손가락이 살짝 그은 것인지
+  justBegan() {
+    const a = this.active; if (!a) return false;
+    const b = C.strokesBBox([{ pts: a.s.pts, size: 0 }]), span = Math.hypot(b.x1 - b.x0, b.y1 - b.y0) * this.cam.z;
+    return span < 6 || (span < 40 && performance.now() - a.t0 < 300);
+  }
   cancelActive() {
     if (!this.active) return;
     clearTimeout(this.holdT);
@@ -1127,17 +1183,24 @@ class Board {
     a.sent = a.s.pts.length;
     Net.send(msg, true);
   }
+  // 지우개 반지름(화면 점). 확대해도 처음 폭 맞춤 때보다 커지지 않아요. 보이는 원과 지워지는 범위가 이 값 하나를 같이 써요
+  eraserScreenR() {
+    const pad = this.W < 600 ? 8 : 28, fitZ = Math.min(2, (this.W - pad * 2) / C.PAGE_W);
+    return S.eraser.size * Math.min(this.cam.z, fitZ, 1);
+  }
   eraseAt(w) {
     const er = this.erase, l = this.layOf(er.pid); if (!l) return;
-    const x = w.x, y = w.y - l.y, r = S.eraser.size;
+    const x = w.x, y = w.y - l.y, r = this.eraserScreenR() / this.cam.z;
+    const { x: px, y: py } = er.last || { x, y };
+    er.last = { x, y };
     const ops = [];
     for (const s of l.p.strokes) {
       if (!canTouchStroke(this.nb, s)) continue;
       if (S.eraser.mode === 'stroke') {
-        if (C.strokeHit(s, x, y, r)) ops.push({ k: 'del', p: er.pid, ids: [s.id] });
+        if (C.strokeHit(s, x, y, r, px, py)) ops.push({ k: 'del', p: er.pid, ids: [s.id] });
         else continue;
       } else {
-        const pieces = C.splitStroke(s, x, y, r);
+        const pieces = C.splitStroke(s, x, y, r, px, py);
         if (!pieces) continue;
         ops.push({ k: 'del', p: er.pid, ids: [s.id] });
         if (pieces.length) ops.push({ k: 'add', p: er.pid, s: pieces });
@@ -1161,6 +1224,16 @@ class Board {
     this.laser.push(p); this.dirty = true;
     Net.send({ t: 'laser', nb: this.nb, p: p.pid, x: C.round2(p.x), y: C.round2(p.y) }, true);
   }
+}
+
+// S펜 버튼 때문에 끊긴 획이면 없던 일로 (실행 취소 기록도 남기지 않아요)
+function dropCut() {
+  const c = S.cut; S.cut = null;
+  if (!c || performance.now() - c.at > 150) return;
+  const e = S.undo[S.undo.length - 1];
+  if (!e || e.op.k !== 'add' || e.op.s[0].id !== c.id) return;
+  S.undo.pop(); S.redo = c.redo;
+  doOp(c.nb, { k: 'del', p: c.pid, ids: [c.id] }, null);
 }
 
 function currentPenColor(nb) {
@@ -1262,7 +1335,7 @@ function buildBoards() {
   for (const b of S.boards) if (splitChanged || !b.fitted) b.refit();
   for (const b of S.boards) S.badge[b.nb] = false;
   clearSel();
-  renderTabs(); updatePageBar(); sendView();
+  renderTabs(); updatePageBar(); Sync.settle();
 }
 function renderTabs() {
   const order = S.role === 's' ? ['s', 't'] : ['t', 's'];
@@ -1271,36 +1344,10 @@ function renderTabs() {
   $('#corrBtn').hidden = !(activeNb === 's');
   $('#corrBtn').textContent = S.hideCorr ? '첨삭 보기' : '첨삭 숨기기';
   $('#splitBtn').classList.toggle('on', S.split);
-  updateFollow();
 }
 function updatePageBar() {
   const b = S.active; if (!b) return;
   $('#pageNo').textContent = `${b.currentIndex() + 1} / ${b.lay.length}`;
-}
-function updateFollow() {
-  updateLead();
-  const f = $('#followBtn'), pv = S.peerView;
-  if (S.role === 'v') {
-    f.hidden = false; f.classList.toggle('off', !S.vFollow);
-    f.textContent = S.vFollow ? '따라보기 켜짐' : '따라보기 꺼짐';
-    f.title = '켜 두면 선생님·학생이 쓰는 쪽과 자리로 화면이 따라가요';
-    return;
-  }
-  if (!pv || !S.connected) { f.hidden = true; return; }
-  const who = S.role === 't' ? ((Net.names().length > 1 && pv.name) || '학생') : '선생님';
-  f.hidden = false;
-  f.textContent = `${who}: ${nbName(pv.nb)} ${pv.i + 1}쪽 보기`;
-}
-function followPeer() {
-  if (S.role === 'v') {
-    toggleFollow();
-    return;
-  }
-  const pv = S.peerView; if (!pv) return;
-  let b = S.boards.find((x) => x.nb === pv.nb);
-  if (!b) { S.showNb = pv.nb; buildBoards(); b = S.boards.find((x) => x.nb === pv.nb); }
-  const i = b.lay.findIndex((l) => l.p.id === pv.p);
-  b.goPage(i >= 0 ? i : pv.i); S.active = b; renderTabs();
 }
 // ---------- 질문하기: 학생이 선생님 노트 위에 쓰기 ----------
 // 학생 화면에서 켜고 끄기. 선생님 쪽은 Net.hostAsk / Net.endAsk가 해요
@@ -1311,11 +1358,12 @@ function setAsk(on, fromPeer = false, own = false) {
     // 선생님 노트에 쓴 것의 실행 취소 기록은 지움 (선생님이 받지 않아요)
     S.undo = S.undo.filter((e) => e.nb !== 't'); S.redo = S.redo.filter((e) => e.nb !== 't'); updateUndo();
     for (const b of S.boards) if (b.nb === 't' && b.active) b.cancelActive();
-    if (S.active && S.active.nb === 't' && !S.split && !own) { S.showNb = 's'; buildBoards(); }
+    // 학생이 스스로 끝냈을 때만 자기 노트로 (모든 기기가 같이 가요). 선생님이 껐으면 보던 노트 그대로
+    if (S.active && S.active.nb === 't' && !S.split && !fromPeer) { S.showNb = 's'; buildBoards(); sendTab(); }
   } else if (!fromPeer) {
     if (S.split) S.active = S.boards.find((b) => b.nb === 't') || S.active;
     else { S.showNb = 't'; buildBoards(); }
-    renderToolOptions();
+    sendTab(); renderToolOptions();
   }
   if (!fromPeer) Net.send({ t: 'ask', on }, true);
   if (on && !was && !fromPeer) toast('선생님 노트에 질문을 써요. 다 쓰면 질문하기를 다시 눌러 끄세요', 3500);
@@ -1338,94 +1386,62 @@ function askOpOk(op, on) {
   if (op.k === 'set') return op.map && Object.keys(op.map).every(mine);
   return false;
 }
-// ---------- 따라보기: 내 다른 기기(또는 상대)가 보는 쪽으로 화면을 옮김 ----------
-// 쓰는 기기의 화면이 갑자기 움직이면 안 되니까, 한 번이라도 쓰면 꺼지고 방금 만졌을 때도 움직이지 않아요
-function canFollow() {
-  if (!S.vFollow || performance.now() - S.inputAt < 5000) return false;
-  return !S.boards.some((b) => b.active || b.erase || b.lasso || b.drag || b.pan || b.gesture || b.sel);
-}
-// 이 기기에서 처음 쓸 때: 따라보기를 끄고, 지금 쪽을 상대에게 알림
-function wroteHere() {
-  const first = !S.wrote; S.wrote = true;
-  if (S.vFollow) {
-    S.vFollow = false; updateFollow();
-    if (S.role === 'v') toast('여기서 쓰는 동안에는 화면이 저절로 움직이지 않아요. 다시 따라가려면 [따라보기]를 눌러요', 4500);
-  }
-  if (first && S.role === 'v') sendView();
-}
-function toggleFollow() {
-  S.vFollow = !S.vFollow; S.inputAt = -1e9; updateFollow();
-  if (S.vFollow) for (const k of ['s', 't']) if (S.vViews[k]) followView(S.vViews[k], k === 't');
-}
-// 화면을 따라 옮긴 것은 상대에게 '내가 보는 쪽'으로 알리지 않아요 (서로 따라가며 도는 것 막기)
-function following(fn) { S.following = true; try { fn(); } finally { S.following = false; } }
-// lead: 선생님이 쓰는 기기나 내 다른 기기라서, 보던 노트까지 바꿔 가며 따라감
-function followView(m, lead) {
-  if (!m || (m.nb !== 't' && m.nb !== 's') || !canFollow()) return;
-  if (!lead && S.vViews.t && S.vViews.t.nb === m.nb) return;   // 같은 노트면 선생님 쪽 먼저
-  following(() => {
-    let b = S.boards.find((x) => x.nb === m.nb);
-    if (!b) {
-      if (!lead) return;
-      S.showNb = m.nb; buildBoards(); renderToolOptions(); b = S.boards.find((x) => x.nb === m.nb); if (!b) return;
-    }
-    const i = b.lay.findIndex((l) => l.p.id === m.p);
-    if (i >= 0 && i !== b.currentIndex()) b.goPage(i);
+// ---------- 화면 함께 넘기기: 어느 기기에서 노트·쪽·자리·확대를 바꾸든 모든 기기가 같이 움직임 (규칙은 core.js의 ViewSync) ----------
+const writing = (b) => !!(b.active || b.erase || b.lasso || b.drag);
+const busyBoards = () => S.boards.some((b) => writing(b) || b.pan || b.gesture);
+// 만진 지 좀 됐고 글자를 넣는 중도 아닐 때
+const idleFor = (ms) => performance.now() - S.inputAt >= ms && !$('#dlg').open && document.activeElement?.tagName !== 'INPUT';
+let Sync = null, viewSaveT = 0;
+const viewKey = () => 'views:' + (S.role === 's' ? 's:' : 't:') + S.room;
+function saveViews() { clearTimeout(viewSaveT); viewSaveT = 0; if (Sync && S.role) LS.set(viewKey(), Sync.dump()); }
+function startSync() {
+  Sync = new C.ViewSync({
+    host: S.role === 't',
+    now: () => performance.now(), later: (fn, ms) => setTimeout(fn, ms),
+    linked: () => !S.hwMode && (S.role === 't' || S.connected),   // 혼자 숙제하는 화면은 따로 움직여요
+    send: (v, from) => { if (S.role === 't') Net.fanView(v, from); else Net.send({ t: 'view', ...v }, true); },
+    reply: (from, v) => Net.vsend(from, { t: 'view', ...v, who: 't' }),
+    pages: (nb) => S.doc.nb[nb].pages,
+    show: (nb, v) => { const b = S.boards.find((x) => x.nb === nb); return !b || !b.W || b.showView(v); },
+    goNb,
+    busy: busyBoards, idle: () => idleFor(2500),
+    save: () => { if (!viewSaveT) viewSaveT = setTimeout(saveViews, 500); },
   });
+  Sync.load(LS.get(viewKey(), null));
 }
-// ---------- 학생 화면 같이 넘기기: 선생님이 다른 노트·쪽으로 가면 학생 화면도 따라감 ----------
-function setLead(on) {                       // 수업을 연 기기에서만
-  S.lead = !!on; LS.set('lead', S.lead);
-  const m = { t: 'lead', on: S.lead }; Net.toStudents(m); Net.fan(m);
-  if (S.lead && !S.lastView) sendView();
-  updateLead();
+// 다른 기기가 보는 노트로. 나란히 보기에서는 그쪽 노트를 '지금 노트'로만 바꿔요
+function goNb(nb) {
+  const b = S.boards.find((x) => x.nb === nb);
+  if (b) {
+    if (S.active === b) return true;
+    if (!idleFor(2500)) return false;
+    S.active = b; renderTabs(); updatePageBar();
+  } else { S.showNb = nb; buildBoards(); }
+  renderToolOptions();
+  return true;
 }
-function updateLead() {
-  const b = $('#leadBtn'); if (!b) return;
-  b.hidden = !(S.connected && isTeacher() && (S.role === 't' || S.leadKnown));
-  b.classList.toggle('on', S.lead); b.textContent = `학생도 같이 넘기기 ${S.lead ? '켜짐' : '꺼짐'}`;
+// 나란히 보기에서 다른 노트를 만짐: 넘긴 것은 아니라서, 한 노트만 보는 기기가 쉬고 있을 때만 따라와요
+function sendFocus(b) {
+  if (!b.W || !Sync.o.linked()) return;
+  const v = { ...b.view(), focus: 1 };
+  if (S.role === 't') Net.fanView(v, null); else Net.send({ t: 'view', ...v }, true);
 }
-let leadT = 0, leadLate = false;
-// 학생: 선생님이 '다른 쪽으로 갔을 때' 한 번만 따라가요 (같은 쪽에 머무는 동안은 학생이 마음대로 넘겨 볼 수 있어요).
-// 쓰거나 만지는 중이면 손을 뗀 뒤 잠깐 기다려요
-function leadStudent() {
-  clearTimeout(leadT);
-  const m = S.peerView; if (S.role !== 's' || !S.lead || !S.connected || S.hwMode || !m || (m.nb !== 't' && m.nb !== 's')) { leadLate = false; return; }
-  const key = m.nb + ':' + m.p; if (key === S.leadKey) { leadLate = false; return; }
-  const busy = performance.now() - S.inputAt < 2500 || $('#dlg').open || document.activeElement?.tagName === 'INPUT'
-    || S.boards.some((b) => b.active || b.erase || b.lasso || b.drag || b.pan || b.gesture || b.sel);
-  if (busy || !S.doc.nb[m.nb].pages.some((p) => p.id === m.p)) { leadLate = leadLate || busy; leadT = setTimeout(leadStudent, 300); return; }
-  S.leadKey = key;
-  following(() => {
-    let b = S.boards.find((x) => x.nb === m.nb), moved = !b;
-    if (!b) { S.showNb = m.nb; buildBoards(); renderToolOptions(); b = S.boards.find((x) => x.nb === m.nb); if (!b) return; }
-    const i = b.lay.findIndex((l) => l.p.id === m.p);
-    if (i !== b.currentIndex()) { b.goPage(i); moved = true; }
-    // f: 따라간 것이라 이 학생의 다른 기기에 다시 알리지 않아도 돼요 (그 기기도 직접 따라가요)
-    if (moved) { Net.send({ t: 'view', nb: m.nb, p: m.p, i, f: 1 }, true); if (leadLate) toast(`선생님이 보는 ${nbName(m.nb)} ${i + 1}쪽으로 왔어요`, 1800); }
-  });
-  leadLate = false;
-}
-// 지금 쓰고 있는 획이 화면 밖이면 그쪽으로 옮김
+// 이 기기에서 노트를 바꿈
+function sendTab() { const b = S.active; if (b && b.W) Sync.local(b.view(), true); }
+// 지금 쓰고 있는 획이 화면 밖이면 보일 만큼만 옮김 (화면 크기가 다른 기기용. 만지는 중에는 움직이지 않아요)
+let liveId = '', liveAt = -1e9;
 function followLive(m) {
-  if (!m.a || !m.a.length || !canFollow()) return;
+  if (S.hwMode || !m.a || !m.a.length || busyBoards() || !idleFor(5000)) return;
+  const now = performance.now(); if (m.id !== liveId && now - liveAt < 3000 && S.boards.some((x) => x.live.has(liveId))) return;   // 둘이 함께 쓸 때 왔다 갔다 하지 않게
+  liveId = m.id; liveAt = now;
   const b = S.boards.find((x) => x.nb === m.nb); if (!b || !b.W) return;
   const l = b.layOf(m.p); if (!l) return;
-  const pt = m.a[m.a.length - 1], x = pt[0], y = l.y + pt[1];
-  const z = b.cam.z, vw = b.W / z, vh = b.H / z, mx = vw * 0.12, my = vh * 0.12;
-  if (x >= b.cam.x + mx && x <= b.cam.x + vw - mx && y >= b.cam.y + my && y <= b.cam.y + vh - my) return;
-  b.cam.x = x - vw / 2; b.cam.y = y - vh / 2; following(() => b.camChanged());
-}
-let viewT = 0;
-function sendView() {
-  if (S.following) return;
-  if (S.role === 'v' && !S.wrote) return;   // 보기만 하는 보조 화면을 넘겨 봐도 학생에게는 알리지 않아요
-  clearTimeout(viewT);
-  viewT = setTimeout(() => {
-    const b = S.active; if (!b || !b.lay.length) return;
-    const i = b.currentIndex();
-    Net.send({ t: 'view', nb: b.nb, p: b.lay[i].p.id, i }, true);
-  }, 250);
+  const pt = m.a[m.a.length - 1], x = pt[0], y = l.y + pt[1], z = b.cam.z, vw = b.W / z, vh = b.H / z, mx = vw * 0.12, my = vh * 0.12;
+  if (x >= b.cam.x && x <= b.cam.x + vw && y >= b.cam.y && y <= b.cam.y + vh) return;
+  // 함께 보는 자리 가까이에서 쓸 때만. 이미 다른 쪽으로 넘어갔으면(쓰던 기기는 펜을 떼면 따라와요) 되돌아가지 않아요
+  const at = Sync.views[m.nb] && C.viewToCam(Sync.views[m.nb], b.W, b.lay); if (at && (y < at.y || y > at.y + vh * 2)) return;
+  b.cam.x = Math.min(Math.max(b.cam.x, x - vw + mx), x - mx); b.cam.y = Math.min(Math.max(b.cam.y, y - vh + my), y - my);
+  b.camChanged(false);
 }
 
 // ---------------- 도구 막대 ----------------
@@ -1476,13 +1492,6 @@ function renderToolOptions() {
 // 선생님도 처음부터 나란히 보게 바뀌어서, 예전에 저장된 선생님 값은 한 번 무시해요
 const splitKey = (role) => role === 't' ? 'split2.t' : 'split.' + role;
 function bindToolbar() {
-  if (S.role !== 's' && !$('#leadBtn')) {
-    $('#followBtn').insertAdjacentHTML('beforebegin', '<button id="leadBtn" class="chip" hidden title="켜 두면 내가 다른 노트·쪽으로 갈 때 학생 화면도 따라와요"></button>');
-    $('#leadBtn').onclick = () => {
-      if (S.role === 'v') Net.send({ t: 'lead', on: !S.lead }, true); else setLead(!S.lead);
-      toast(S.lead === (S.role === 'v') ? '이제 학생이 자유롭게 넘겨 볼 수 있어요' : '이제 내가 넘기면 학생 화면도 따라와요', 2200);
-    };
-  }
   if (S.role !== 's' && !$('#tools [data-tool="hard"]')) $('#tools [data-tool="laser"]').insertAdjacentHTML('afterend', '<button class="tool" data-tool="hard" title="어려움 체크 (학생에게는 안 보여요)"><svg viewBox="0 0 24 24"><rect x="3.5" y="3.5" width="17" height="17" rx="4"/><path d="M8 12.5l3 3 5.5-7"/></svg></button>');
   $$('#tools .tool[data-tool]').forEach((b) => b.addEventListener('click', () => setTool(b.dataset.tool)));
   $('#swapBtn').addEventListener('click', swapTool);
@@ -1512,12 +1521,11 @@ function bindToolbar() {
   $('#undoBtn').onclick = undo; $('#redoBtn').onclick = redo;
   $('#pasteBtn').onclick = paste;
   $('#corrBtn').onclick = () => { S.hideCorr = !S.hideCorr; clearSel(); dirtyAll(); renderTabs(); };
-  $('#followBtn').onclick = followPeer;
   $('#selBar').addEventListener('click', (e) => { const a = e.target.dataset.sel; if (a) selAction(a); });
   $('#tabs').addEventListener('click', (e) => {
     const nb = e.target.closest('[data-nb]')?.dataset.nb; if (!nb) return;
-    if (S.split) { S.active = S.boards.find((b) => b.nb === nb); renderTabs(); updatePageBar(); renderToolOptions(); return; }
-    if (S.showNb !== nb) { S.showNb = nb; buildBoards(); renderToolOptions(); }
+    if (S.split) { S.active = S.boards.find((b) => b.nb === nb); renderTabs(); updatePageBar(); renderToolOptions(); sendTab(); return; }
+    if (S.showNb !== nb) { S.showNb = nb; buildBoards(); renderToolOptions(); sendTab(); }
   });
   $('#splitBtn').onclick = () => { S.split = !S.split; LS.set(splitKey(S.role), S.split); if (!S.split && S.active) S.showNb = S.active.nb; buildBoards(); };
   $('#prevPage').onclick = () => S.active && S.active.goPage(S.active.currentIndex() - 1);
@@ -1572,7 +1580,7 @@ function addPages(b, pages) {
   const ops = pages.map((p, k) => ({ k: 'pageAdd', i: at + k, page: p }));
   const inv = pages.map((p) => ({ k: 'pageDel', id: p.id }));
   doOp(b.nb, { k: 'batch', ops }, { k: 'batch', ops: inv });
-  b.goPage(at);
+  (S.boards.find((x) => x.nb === b.nb) || b).goPage(at);   // 고르는 사이 다른 기기를 따라 노트가 바뀌었을 수 있어요
 }
 function deletePage() {
   const b = S.active; if (!b || !canPage(b.nb)) return;
@@ -1994,8 +2002,8 @@ function adoptDoc(doc) {
   S.doc = doc; S.doc.acks = acks; S.docAt = Date.now(); S.fresh = false; stamp();
   S.undo = []; S.redo = []; updateUndo(); clearSel();
   pathCache.clear(); boxCache.clear();
-  for (const b of S.boards) { b.layout(); b.clampCam(); b.dirtyBase = true; }
-  saveNow(); updatePageBar(); renderHw();
+  for (const b of S.boards) b.relayout();
+  Sync.docChanged(); saveNow(); updatePageBar(); renderHw();
 }
 // 고르지 않은 노트를 이 기기에 따로 남김 (최근 5개)
 async function keepOld(doc, at, from) {
@@ -2027,12 +2035,9 @@ function oldNotesDialog() {
 // ---------------- 메뉴 / 대화상자 ----------------
 function menuPop(anchor) {
   const b = S.active, edit = b && canPage(b.nb);
-  // 선생님·학생 모두, 내 다른 기기가 함께 들어와 있으면 그 화면을 따라갈지 고를 수 있어요 (보조 화면은 위쪽 버튼)
-  const mate = (S.role === 't' && Net.viewers.size) || (S.role === 's' && S.own);
   openPop(anchor, `<div class="menu">
     ${S.role === 't' ? '<button data-m="invite">학생 초대 링크</button><button data-m="second">내 태블릿 연결 (필기용 보조 화면)</button>' : ''}
     ${S.role === 's' && !S.second ? '<button data-m="pen">내 태블릿 연결 (필기용 보조 화면)</button>' : ''}
-    ${mate ? `<button data-m="follow">내 다른 기기 따라보기 ${S.vFollow ? '끄기' : '켜기'}</button>` : ''}
     <button data-m="books">교재 펼치기</button>
     <button data-m="fit">화면에 맞추기</button>
     ${edit ? `<button data-m="bg">이 페이지 배경 바꾸기</button><button data-m="delpage">이 페이지 지우기</button>` : ''}
@@ -2043,7 +2048,7 @@ function menuPop(anchor) {
       const m = e.target.dataset.m; if (!m) return;
       closePop();
       ({
-        invite: inviteDialog, second: secondScreenDialog, pen: penScreenDialog, old: oldNotesDialog, follow: () => { toggleFollow(); toast(S.vFollow ? '내 다른 기기가 보는 쪽을 따라가요' : '따라보기를 껐어요'); }, books: materialsDialog, fit: () => { b.fit(); b.camChanged(); }, delpage: deletePage,
+        invite: inviteDialog, second: secondScreenDialog, pen: penScreenDialog, old: oldNotesDialog, books: materialsDialog, fit: () => { const i = b.currentIndex(); b.fit(); b.goPage(i); }, delpage: deletePage,
         bg: () => openPop(anchor, `<div class="menu">${[['blank', '빈 종이'], ['grid', '모눈'], ['lined', '줄'], ['dot', '점']].map(([k, n]) => `<button data-bg="${k}">${n}</button>`).join('')}</div>`, (p2) => { p2.onclick = (ev) => { if (ev.target.dataset.bg) { setBackground(b, ev.target.dataset.bg); closePop(); } }; }),
         png: exportPNG, pdf: exportPDF, json: exportJSON, load: importJSON, settings: settingsDialog, help: helpDialog,
         leave: () => confirmDlg('수업에서 나갈까요?', '노트는 이 기기에 저장돼 있어요. 같은 코드로 다시 들어오면 이어서 쓸 수 있어요.', '나가기', async () => { await saveNow(); Net.close(); location.href = location.pathname; }),
@@ -2156,9 +2161,9 @@ function helpDialog() {
   dialog(`<h3>사용법</h3><div class="help">
     <p><b>펜 고르기</b> 펜을 한 번 더 누르면 만년필·볼펜·붓펜과 굵기를 고를 수 있어요.</p>
     <p><b>도형·곡선</b> 직선, 원, 사각형, 삼각형, 원호, 포물선, 물결선을 그리고 펜을 잠깐 멈추면 반듯해져요. 다시 움직이면 원래대로 돌아와요.</p>
-    <p><b>문질러 지우기</b> 펜으로 지울 글씨 위를 여러 번 왔다 갔다 문지르면 그 글씨가 지워져요.</p>
+    <p><b>문질러 지우기</b> 설정에서 켜면, 펜으로 글씨 위를 여러 번 왔다 갔다 문질러 지울 수 있어요. 처음에는 꺼져 있어요.</p>
     <p><b>직전 도구</b> 화면 아래 동그란 버튼을 누르면 바로 전 도구(펜 ↔ 지우개 등)로 바뀌어요. 키보드는 X예요.</p>
-    <p><b>실행 취소</b> 두 손가락으로 톡 치면 취소, 세 손가락이면 다시 실행이에요.</p>
+    <p><b>실행 취소</b> 도구 막대의 화살표 버튼을 눌러요. 키보드는 Ctrl+Z예요. 손가락 탭으로는 취소되지 않아요.</p>
     <p><b>화면 이동</b> 두 손가락으로 끌고 벌려요. PC는 휠, Ctrl+휠로 확대해요.</p>
     <p><b>S펜·애플펜슬</b> 펜을 쓰면 손가락은 화면 이동만 해요. S펜 버튼을 누른 채 쓰면 지워져요.</p>
     <p><b>질문하기</b> 학생이 질문하기를 누르면 선생님 노트 위에 보라색으로 쓸 수 있어요. 선생님은 위의 '학생 질문 중 · 끄기'로 끌 수 있어요.</p>
@@ -2166,8 +2171,7 @@ function helpDialog() {
     <p><b>선생님 기기 둘</b> PC에서 '선생님으로 시작'으로 방을 열고, 태블릿에서는 '선생님 보조 화면'으로 들어가 필기해요. PC 메뉴(⋯)의 '내 태블릿 연결'에 QR이 있어요.</p>
     <p><b>학생 기기 둘</b> PC에서 '학생으로 참여'로 들어오고, 태블릿에서는 '학생 보조 화면'으로 같은 이름을 넣어 들어와요. PC 메뉴(⋯)의 '내 태블릿 연결'에 QR이 있어요. 태블릿은 카메라·마이크·소리가 꺼져 있고, 버튼을 누르면 켜져요.</p>
     <p><b>여러 학생</b> 같은 수업 코드로 함께 들어올 수 있어요. 학생 노트 한 권을 같이 써요. 작은 영상을 누르면 크게 보여요.</p>
-    <p><b>따라보기</b> 쓰지 않는 기기는 쓰는 기기의 쪽을 따라가요. 그 기기에서 쓰기 시작하면 꺼져요.</p>
-    <p><b>학생도 같이 넘기기</b> 켜 두면 선생님이 다른 노트나 쪽으로 갈 때 학생 화면도 따라가요. 학생이 쓰는 중이면 다 쓸 때까지 기다려요. 학생이 혼자 풀 때는 선생님이 위쪽 버튼으로 꺼요.</p>
+    <p><b>함께 보기</b> 선생님이든 학생이든, 어느 기기에서 노트·쪽을 넘기거나 화면을 움직이고 확대·축소하면 모든 기기가 같이 움직여요. 쓰는 중인 기기는 펜을 뗀 뒤에 따라와요.</p>
     <p><b>숙제</b> 선생님이 교재를 학생 노트에 넣고, 위쪽 숙제 버튼의 '새로 내기'에서 정답을 적어요. 학생은 수업이 없을 때 첫 화면의 '숙제 하기'로 들어와 풀고 제출해요. 다음에 선생님과 이어질 때 풀이와 답이 넘어와요.</p>
     ${S.role === 's' ? '' : '<p><b>어려움 체크</b> 네모 체크 도구를 고르고 문제 옆을 누르면 학생이 어려워한 정도를 적어 둘 수 있어요. 누를 때마다 조금(✓) → 어려움(✓✓) → 많이(✓✓✓) → 지움이에요. \'모아 보기\'를 누르면 어려워한 문제만 골라 볼 수 있어요. 학생 화면과 PDF에는 안 나와요.</p>'}
     <p><b>교재</b> 위쪽 교재 버튼에서 고르면 지금 쪽 뒤에 들어가고 상대에게도 보여요.</p>
@@ -2180,7 +2184,7 @@ function settingsDialog() {
     <label class="check"><input type="checkbox" id="optStylus" ${S.opt.stylusOnly ? 'checked' : ''}> 펜으로만 쓰기 (손가락은 화면 이동·확대만)</label>
     <label class="check"><input type="checkbox" id="optAuto" ${S.opt.autoStylus ? 'checked' : ''}> 펜이 감지되면 자동으로 켜기</label>
     <label class="check"><input type="checkbox" id="optSnap" ${S.opt.snap ? 'checked' : ''}> 그리고 멈추면 도형·곡선 반듯하게</label>
-    <label class="check"><input type="checkbox" id="optScratch" ${S.opt.scratch !== false ? 'checked' : ''}> 펜으로 여러 번 문지르면 지우기</label>
+    <label class="check"><input type="checkbox" id="optScratch" ${S.opt.scratchOn === true ? 'checked' : ''}> 펜으로 여러 번 문지르면 지우기</label>
     <label class="check"><input type="checkbox" id="optSwap" ${S.opt.swap !== false ? 'checked' : ''}> 직전 도구로 바꾸는 동그란 버튼 보이기</label>
     <label class="check"><input type="checkbox" id="optSwapR" ${S.opt.swapSide === 'right' ? 'checked' : ''}> 그 버튼을 오른쪽에 두기 (왼손잡이)</label>
     <p>연결이 계속 안 되면 TURN 서버를 넣어 보세요 (선택).</p>
@@ -2192,7 +2196,7 @@ function settingsDialog() {
       d.onclose = null;
       if (d.returnValue !== 'ok') return;
       S.opt.stylusOnly = $('#optStylus', f).checked; S.opt.autoStylus = $('#optAuto', f).checked; S.opt.snap = $('#optSnap', f).checked;
-      S.opt.scratch = $('#optScratch', f).checked; S.opt.swap = $('#optSwap', f).checked; S.opt.swapSide = $('#optSwapR', f).checked ? 'right' : 'left';
+      S.opt.scratchOn = $('#optScratch', f).checked; S.opt.swap = $('#optSwap', f).checked; S.opt.swapSide = $('#optSwapR', f).checked ? 'right' : 'left';
       LS.set('opt', S.opt); updateSwap();
       const urls = $('#tUrl', f).value.trim();
       if (urls && !/^turns?:[^\s]+$/i.test(urls)) { toast('TURN 주소는 turn: 이나 turns: 로 시작해야 해요. 연결 설정은 저장하지 않았어요', 4500); return; }
@@ -2522,6 +2526,7 @@ const MAX_STUDENTS = 8, MAX_VIEWERS = 3;
 const Net = {
   peer: null, conn: null, call: null, q: [], closed: false, stopped: false,   // 선생님의 conn·call은 크게 보는 학생 것이에요
   log: [], seq: 0,                       // 학생·보조 화면: 아직 확인 못 받은 필기
+  kept: {},                              // 선생님: 기기마다 이 기기에 저장까지 끝난 필기 번호
   base: 0,                               // 학생·보조 화면: 이 기기에 저장돼 있던 마지막 번호
   cands: new Map(), admitQ: [], admitting: null, // 선생님: 들여보낼지 묻는 중인 연결
   studs: new Set(), focusDev: '', met: false,    // 선생님: 들어온 학생 기기들, 크게 보기로 한 기기
@@ -2557,8 +2562,7 @@ const Net = {
     this.conn = f; this.call = f ? f._call : null;
     if (on.length) this.status(`학생 연결됨 · ${names.join(', ')}${on.length > names.length ? ` (기기 ${on.length}대)` : ''}`, 'ok');
     else this.status(`학생 기다리는 중 · 코드 ${S.room}`, 'wait');
-    if (S.peerView && !on.some((c) => c._view && c._view === S.peerView)) S.peerView = on.map((c) => c._view).filter(Boolean).pop() || null;
-    updateFollow(); V.renderPeers();
+    V.renderPeers();
   },
   liveConn() { return this.conn && this.conn.open ? this.conn : null; },
   start() {
@@ -2671,12 +2675,12 @@ const Net = {
     if (S.role === 's' && c === this.conn) {
       clearTimeout(this.openT);
       this.status('선생님이 확인하는 중', 'wait');
-      this.raw({ t: 'hello', role: 's', ver: 2, second: S.second ? 1 : 0, pc: CAM_LIST ? 1 : 0, name: S.name, dev: S.dev, w: C.docWeight(S.doc), seq: this.seq, has: Object.keys(S.assets).filter((id) => !id.startsWith(MAT)) });
+      this.raw({ t: 'hello', role: 's', ver: 2, sync: 1, second: S.second ? 1 : 0, pc: CAM_LIST ? 1 : 0, name: S.name, dev: S.dev, w: C.docWeight(S.doc), seq: this.seq, has: Object.keys(S.assets).filter((id) => !id.startsWith(MAT)) });
     }
     if (S.role === 'v' && c === this.conn) {
       clearTimeout(this.openT);
       this.status('수업을 연 기기에서 허락하기를 기다리는 중', 'wait');
-      this.raw({ t: 'hello', role: 'v', ver: 2, name: S.name, dev: S.dev, key: S.vkey || '', w: C.docWeight(S.doc), at: S.docAt, hist: S.doc.hist || [], has: Object.keys(S.assets).filter((id) => !id.startsWith(MAT)) });
+      this.raw({ t: 'hello', role: 'v', ver: 2, sync: 1, name: S.name, dev: S.dev, key: S.vkey || '', w: C.docWeight(S.doc), at: S.docAt, hist: S.doc.hist || [], has: Object.keys(S.assets).filter((id) => !id.startsWith(MAT)) });
     }
   },
   beat() {
@@ -2685,9 +2689,10 @@ const Net = {
     if (S.role !== 't' && this.conn) all.push(this.conn);
     for (const c of all) {
       if (!c.open) continue;
-      const ping = { t: 'ping' };
-      if (this.studs.has(c) || this.viewers.has(c)) ping.ack = this.ackFor(c);
-      this.sendTo(c, ping);
+      // 들어온 기기에는 앞서 보낸 노트 뒤에 줄을 세워 보내요. 앞질러 가면 그 노트에 아직 없는 필기까지 지워 버려서 글씨가 예전으로 돌아가요.
+      // 저장이 끝난 필기만 받았다고 알려요 (저장 전에 이 기기가 꺼져도 학생 기기가 다시 보낼 수 있게)
+      if (this.studs.has(c) || this.viewers.has(c)) { if (!c._q.length) this.vsend(c, { t: 'ping', ack: this.kept[c._ack] || 0 }); }
+      else this.sendTo(c, { t: 'ping' });
       if (now - (c._last || now) > 15000) this.dropped(c);
     }
   },
@@ -2709,7 +2714,7 @@ const Net = {
     if (this.call) { const call = this.call; this.call = null; try { call.close(); } catch {} }
     V.clearRemote('다시 연결하는 중');
     for (const b of S.boards) { b.live.clear(); b.dirty = true; }
-    S.peerView = null; updateFollow();
+    Sync.clear();
     if (!this.stopped) { this.status('연결이 끊겨 다시 연결하는 중', 'bad'); this.retry(2000); }
   },
   // 선생님: 학생 기기 하나가 나감. 다른 학생과의 수업은 그대로 이어져요
@@ -2864,13 +2869,11 @@ const Net = {
   welcomeViewer(c) {
     stamp(); scheduleSave();
     const has = new Set((c._hello && c._hello.has) || []);
-    this.vsend(c, { t: 'hello', role: 't', name: S.name, student: S.peerName, write: 1 });
+    this.vsend(c, { t: 'hello', role: 't', name: S.name, student: S.peerName, write: 1, sync: 1 });
     this.vsend(c, { t: 'state', doc: S.doc, ack: this.ackFor(c) });
     this.sendAssets(c, has);
-    this.vsend(c, { t: 'lead', on: S.lead });
-    if (S.lastView) this.vsend(c, S.lastView);
+    this.joinView(c);
     if (S.askOn) this.vsend(c, { t: 'ask', on: true, who: S.askWho });
-    if (S.peerView && S.connected) this.vsend(c, { ...S.peerView, who: 's' });
     if (S.connected) this.vsend(c, this.focusInfo());
     this.relayTo(c);
   },
@@ -2886,7 +2889,7 @@ const Net = {
   },
   viewerMessage(c, m) {
     if (m.t === 'bye') this.dropped(c);
-    else if (['need', 'stateUp', 'asset', 'op', 'live', 'liveEnd', 'laser', 'view', 'ask', 'lead'].includes(m.t)) onMessage(m, c);
+    else if (['need', 'stateUp', 'asset', 'op', 'live', 'liveEnd', 'laser', 'view', 'ask'].includes(m.t)) onMessage(m, c);
   },
   // 선생님 쪽 연결 하나(학생 기기나 보조 화면)에 차례대로 보냄
   vsend(c, obj) { if (c && c.open) this.many([c], obj); },
@@ -2914,6 +2917,26 @@ const Net = {
   fan(obj) { if (S.role === 't') this.many([...this.viewers].filter((c) => !c._wait), obj); },                 // 보조 화면 모두에게
   toStudents(obj) { if (S.role === 't') this.many(this.ready(), obj); },               // 학생 기기 모두에게
   relay(from, obj) { this.many([...this.ready(), ...this.viewers].filter((c) => c !== from), obj); },   // 보낸 기기만 빼고
+  // 화면 넘김을 모두에게 (보낸 기기에도 돌려줘요. ViewSync가 이걸로 차례를 맞춰요)
+  fanView(v, from) {
+    const m = { t: 'view', ...v, who: from && !from._viewer ? 's' : 't' };
+    const all = [...this.ready(), ...[...this.viewers].filter((c) => !c._wait)];
+    this.many(all.filter((c) => c._hello && c._hello.sync), m);
+    for (const c of all) if (!(c._hello && c._hello.sync)) this.oldView(c, m);
+  },
+  // 옛 앱에는 쪽이 바뀔 때만, 쪽만 알려요
+  oldView(c, m) {
+    const key = m.nb + ':' + m.p; if (c._oldKey === key) return;
+    c._oldKey = key; this.vsend(c, { t: 'view', nb: m.nb, p: m.p, i: m.i, who: m.who });
+  },
+  // 막 들어온 기기를 지금 보는 곳으로
+  joinView(c) {
+    Sync.flush();
+    const nb = Sync.last || 't', other = nb === 't' ? 's' : 't', { [nb]: now, [other]: rest } = Sync.views;
+    if (c._hello && c._hello.sync) { this.vsend(c, { t: 'view', ...rest, who: 't', bg: 1 }); this.vsend(c, { t: 'view', ...now, who: 't', sw: 1 }); return; }
+    this.vsend(c, { t: 'lead', on: true });   // 옛 앱은 이걸 켜 둬야 따라와요
+    this.oldView(c, { ...now, who: 't' });
+  },
   // 같은 학생의 다른 기기 (옛 화면은 이 정보를 몰라서 빼요)
   mates(c) { return c._viewer ? [] : this.ready().filter((x) => x !== c && x._name === c._name && x._hello && x._hello.ver >= 2); },
   // ----- 질문하기 (같은 학생의 기기들은 함께 켜지고 꺼져요) -----
@@ -2963,17 +2986,14 @@ const Net = {
   welcome(c) {
     if (!this.studs.has(c) || c._ready) return;
     c._ready = true; this.met = true;
-    this.vsend(c, { t: 'hello', role: 't', ver: 2, name: S.name, second: c._second ? 1 : 0 });
+    this.vsend(c, { t: 'hello', role: 't', ver: 2, sync: 1, name: S.name, second: c._second ? 1 : 0 });
     this.vsend(c, { t: 'state', doc: S.doc, ack: this.ackFor(c) });
     this.sendAssets(c, new Set((c._hello && c._hello.has) || []));
     this.vsend(c, { t: 'media', mic: V.micOn, cam: V.camOn });
-    this.vsend(c, { t: 'lead', on: S.lead });
-    if (S.lastView) this.vsend(c, S.lastView); else sendView();
+    this.joinView(c);
     this.syncStuds();
     const mates = this.mates(c);
     if (mates.some((x) => x._ask)) { c._ask = true; this.vsend(c, { t: 'ask', on: true, own: 1 }); }
-    const last = mates.find((x) => x._view);
-    if (last && c._hello.ver >= 2) this.vsend(c, { ...last._view, own: 1 });
     toast(c._second ? `${c._name} 님의 필기용 기기가 들어왔어요` : `${c._name || '학생'} 님이 들어왔어요`);
     this.fan({ t: 'peer', on: true, name: S.peerName, joined: c._name });
   },
@@ -2998,8 +3018,7 @@ const Net = {
   send(obj, ephemeral = false) {
     if (S.role === 't') {
       if (obj.t === 'need') { this.many([...this.ready(), ...this.viewers], obj); return; }
-      if (obj.t === 'view') { S.lastView = { ...obj, who: 't' }; this.fan(S.lastView); }
-      else if (FAN.has(obj.t)) this.fan(obj);
+      if (FAN.has(obj.t)) this.fan(obj);
       this.toStudents(obj);
       return;
     }
@@ -3082,6 +3101,7 @@ function onMessage(m, c = null) {
   switch (m.t) {
     case 'ping': if (S.role !== 't') Net.prune(m.ack || 0); break;
     case 'hello': {
+      if (S.role !== 't') Sync.echo = !!m.sync;   // 방을 연 기기가 옛 화면이면 돌려주지 않으니 기다리지 않아요
       if (S.role === 'v') {
         S.peerName = m.student || '';
         setVWrite(!!m.write);
@@ -3131,8 +3151,8 @@ function onMessage(m, c = null) {
         S.doc.acks = Object.assign({}, m.doc.acks, { [c._ack]: m.seq || 0 });
         S.fresh = false; S.openAt = S.docAt; S.baseHist = (S.doc.hist || []).slice(-1)[0] || ''; S.undo = []; S.redo = []; updateUndo(); clearSel();
         pathCache.clear(); boxCache.clear();
-        for (const b of S.boards) { b.layout(); b.clampCam(); b.dirtyBase = true; }
-        saveNow(); updatePageBar(); renderHw();
+        for (const b of S.boards) b.relayout();
+        Sync.docChanged(); saveNow(); updatePageBar(); renderHw();
         toast(`이 기기에 노트가 없어서 ${c._viewer ? '보조 화면' : '학생 기기'}의 노트로 이어서 해요`, 4000);
       }
       if (c._viewer) Net.welcomeViewer(c); else Net.welcome(c);
@@ -3148,17 +3168,16 @@ function onMessage(m, c = null) {
       const gap = (m.ack || 0) - Net.base;
       if (gap > 0) { for (const e of Net.log) if (e.q > Net.base) e.q += gap; Net.seq += gap; }
       Net.base = Infinity;
-      Net.prune(m.ack || 0);
-      // 선생님이 아직 못 받은 내 필기를 다시 적용하고 보내기
-      for (const e of Net.log) { if (e.t === 'op') C.applyOp(S.doc, e.nb, e.op); if (S.role === 's' || S.vWrite) Net.raw(e); }
+      // 선생님이 아직 못 받은 내 필기를 다시 적용하고 보내기. 받았지만 아직 저장 전인 것은 ping이 올 때까지 갖고만 있어요
+      for (const e of Net.log) if (!(e.q <= (m.ack || 0))) { if (e.t === 'op') C.applyOp(S.doc, e.nb, e.op); if (S.role === 's' || S.vWrite) Net.raw(e); }
       S.connected = true;
       inflight.clear(); pathCache.clear(); boxCache.clear();
-      for (const b of S.boards) { b.layout(); b.clampCam(); b.dirtyBase = true; b.checkSel(); }
-      scheduleSave(); updatePageBar(); updateFollow(); renderHw();
-      if (S.role === 'v') { if (S.wrote) sendView(); break; }
+      for (const b of S.boards) { b.relayout(); b.checkSel(); }
+      // 들어오거나 다시 이어진 기기는 자기 화면을 알리지 않고, 곧이어 오는 '지금 보는 곳'에 맞춰요
+      Sync.docChanged(); scheduleSave(); updatePageBar(); renderHw();
+      if (S.role === 'v') break;
       Net.raw({ t: 'media', mic: V.micOn, cam: V.camOn });
       if (S.askOn) Net.raw({ t: 'ask', on: true });
-      sendView();
       if (!Net.call || !Net.call.open) Net.startCall();   // 노트만 다시 받은 것이면 하던 통화는 그대로
       break;
     }
@@ -3213,41 +3232,32 @@ function onMessage(m, c = null) {
         Net.many([...Net.ready(), ...Net.viewers].filter((x) => x !== c && !mates.includes(x)), m);
         Net.many(mates, { ...m, own: 1 });
       }
-      if (m.own) S.own = true;
-      if (S.role === 'v' || m.own || (c && c._viewer)) followLive(m);
+      followLive(m);
       break;
     }
     case 'liveEnd': for (const b of S.boards) if (b.live.delete(m.id)) b.dirty = true; if (S.role === 't') Net.relay(c, m); break;
     case 'laser': for (const b of S.boards) if (b.nb === m.nb) { b.laser.push({ pid: m.p, x: m.x, y: m.y, t: performance.now(), remote: true }); b.dirty = true; } if (S.role === 't') Net.relay(c, m); break;
-    case 'view':
-      if (m.nb !== 't' && m.nb !== 's') break;
-      if (S.role === 'v') { if (m.who === 't' || m.who === 's') { S.vViews[m.who] = m; followView(m, m.who === 't'); } break; }
+    case 'view': {
+      const v = C.cleanView(m); if (!v || S.hwMode || m.f) break;
       if (S.role === 't') {
-        const v = { t: 'view', nb: m.nb, p: m.p, i: m.i };
-        if (c._viewer) {   // 선생님이 다른 기기에서 쓰는 중: 학생에게도 그쪽이 선생님이 보는 쪽이에요
-          S.lastView = { ...v, who: 't' }; S.vViews.t = v;
-          Net.toStudents(v); Net.many([...Net.viewers].filter((x) => x !== c), S.lastView);
-          followView(v, true);
+        if (!c || !(c._ready || c._viewer)) break;
+        if (v.old) {
+          // 옛 앱은 들어올 때와 따라온 뒤에도 자기 쪽을 알려요. 그건 넘긴 게 아니에요
+          const first = !c._oldSeen; c._oldSeen = true; if (first) break;
+        }
+        if (v.focus) {
+          const out = { t: 'view', ...v, who: c._viewer ? 't' : 's' };
+          if (c._viewer) { Sync.focus(v.nb); Net.relay(c, out); } else Net.many(Net.mates(c), out);
           break;
         }
-        c._view = S.peerView = { ...v, name: c._name };
-        updateFollow();
-        Net.fan({ ...S.peerView, who: 's' });
-        if (!m.f) Net.many(Net.mates(c), { ...v, own: 1 });
-        break;
       }
-      if (m.own) { S.own = true; S.vViews.t = m; followView(m, true); break; }
-      S.peerView = m; updateFollow(); leadStudent();
+      Sync.receive(v, c);
       break;
-    case 'lead':
-      if (S.role === 't') { if (c && c._viewer) setLead(m.on); break; }   // 학생은 바꿀 수 없어요
-      if (S.role === 's' && m.on && !S.lead && S.leadKnown) S.leadKey = '';   // 수업 중에 켜면 지금 쪽으로 바로
-      S.lead = !!m.on; S.leadKnown = true; updateLead(); leadStudent();
-      break;
+    }
     case 'peer':
       if (S.role !== 'v') break;
       S.peerName = m.on ? (m.name || '') : '';
-      if (!m.on) { $('#vTitle').textContent = '학생 영상'; delete S.vViews.s; V.clearRemote('학생이 나갔어요'); }
+      if (!m.on) { $('#vTitle').textContent = '학생 영상'; V.clearRemote('학생이 나갔어요'); }
       if (m.left) toast(m.on ? `${m.left} 님의 연결이 끊겼어요` : '학생 연결이 끊겼어요');
       else toast(m.on ? `${m.joined || S.peerName || '학생'} 님이 들어왔어요` : '학생 연결이 끊겼어요');
       break;
@@ -3415,6 +3425,7 @@ async function enter(role, room) {
     for (const k of Object.keys(acks)) S.doc.acks[k] = Math.max(S.doc.acks[k] || 0, acks[k]);
   }
   if (!S.doc.acks) S.doc.acks = {};
+  Net.kept = { ...((saved && saved.doc && saved.doc.acks) || {}) };
   S.fresh = !saved && !useTwin;
   S.openAt = S.docAt; S.sess = C.uid(8); S.baseHist = (S.doc.hist || []).slice(-1)[0] || '';
   if (role !== 't' && saved) { Net.log = Array.isArray(saved.log) ? saved.log : []; Net.seq = Net.base = saved.seq || 0; }
@@ -3422,9 +3433,9 @@ async function enter(role, room) {
   // 나란히 보기: 이 기기에서 마지막에 고른 대로. 처음이면 태블릿·PC에서는 켜진 채로 (휴대폰은 좁아서 꺼 둬요)
   S.split = LS.get(splitKey(role), null) ?? Math.min(innerWidth, innerHeight) >= 560;
   if (S.hwMode) { S.split = false; document.body.classList.add('hw-mode'); }
-  if (role === 't') S.lead = LS.get('lead', true) !== false;
   ensureHw(); bindToolbar(); bindVideo(); bindKeys(); updateAsk();
-  buildBoards(); updateUndo();
+  startSync(); buildBoards(); updateUndo();
+  if (Sync.last && !S.hwMode && !S.split && role !== 's') goNb(Sync.last);
   // 보조 화면이 PC면 마우스로 끌다 잘못 써지지 않게 '이동'부터 시작해요
   setTool(role === 'v' && CAM_LIST ? 'hand' : 'pen');
   for (const ev of ['pointerdown', 'pointerup', 'pointercancel', 'wheel', 'keydown']) addEventListener(ev, () => { S.inputAt = performance.now(); }, { capture: true, passive: true });
@@ -3434,15 +3445,14 @@ async function enter(role, room) {
     // 보조 화면은 카메라·마이크를 쓰지 않아요 (소리 울림 방지)
     V.ready = Promise.resolve(V.stream); V.camOn = false; V.micOn = false;
     $('#vTitle').textContent = '학생 영상'; V.clearRemote('학생 영상을 기다리는 중');
-    updateFollow();
   } else if (S.second) V.ready = V.quiet();   // 필기만 하기로 한 기기
   else V.ready = V.start().catch((err) => { console.warn(err); return V.stream; });
   // 필기만 하는 태블릿은 영상이 노트를 가리지 않게 접어 둬요 (얼굴은 PC로 봐요. +를 누르면 펴져요)
   if (!CAM_LIST && !S.hwMode && (role === 'v' || S.second)) foldVideo(true);
   Net.start();
   if (role === 't' && !saved) setTimeout(inviteDialog, 600);
-  addEventListener('pagehide', () => { hwFlush(); saveNow(); });
-  document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'hidden') saveNow(); });
+  addEventListener('pagehide', () => { hwFlush(); saveNow(); saveViews(); });
+  document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'hidden') { saveNow(); saveViews(); } });
   addEventListener('beforeunload', () => { saveNow(); });
   // 태블릿을 돌리면 좌우 ↔ 위아래로 바뀌어요 (style.css). 폭이 달라지니 다시 맞춰요
   const tall = matchMedia('(max-aspect-ratio: 1/1)'), turned = () => { closePop(); if (S.split || Hw.open) requestAnimationFrame(() => S.boards.forEach((b) => b.refit())); };
@@ -3458,4 +3468,4 @@ if ('serviceWorker' in navigator && location.protocol === 'https:' && !isNativeA
   addEventListener('load', () => navigator.serviceWorker.register('sw.js').catch(() => {}));
 }
 // 테스트용으로 내부 상태 노출
-window.__yj = { S, Net, C, V, hires };
+window.__yj = { S, Net, C, V, hires, enter, doOp, addPages, get Sync() { return Sync; } };
