@@ -114,7 +114,9 @@ test('쓰는 중에는 화면이 안 움직이고, 펜을 떼면 따라가요', 
 });
 
 test('화면이 낮은 기기는 상대가 아래쪽에 쓰면 보일 만큼만 따라 내려가요 (다른 기기는 안 움직여요)', async () => {
-  const { room, t, v, s, done } = await lesson({ s: { split: false, size: [800, 1300] } }); const b = s.board('s'), cam = JSON.stringify(b.cam);
+  const { room, t, v, s, done } = await lesson({ s: { split: false, size: [800, 1300] } });
+  await sleep(650); t.g.document.querySelector('#dlg').open = false;   // 처음 연 방에 저절로 뜨는 초대 창이 떠 있으면 따라가지 않아요
+  const b = s.board('s'), cam = JSON.stringify(b.cam);
   const y = 1200, W = t.board('s'); assert.ok(b.toWorld(0, y).y > W.cam.y + W.H / W.cam.z);
   room.sent = []; pen(b, 'pointerdown', 300, y); await sleep(40); pen(b, 'pointermove', 340, y); await sleep(40); pen(b, 'pointermove', 380, y);
   const seen = () => b.toWorld(0, y).y < W.cam.y + W.H / W.cam.z; for (let i = 0; i < 60 && !seen(); i++) await sleep(30);

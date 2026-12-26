@@ -40,7 +40,10 @@ const S = {
 
 // ---------------- 공용 ----------------
 function toast(msg, ms = 2600) {
-  const t = $('#toast');
+  const t = $('#toast'), d = $('#dlg');
+  // 시작 화면에서도, 대화상자가 떠 있을 때도 보이게 (대화상자는 늘 맨 위라서 안내 글도 그 안에 있어야 보여요)
+  const host = d.open && !d.classList.contains('poly') ? d : document.body;
+  if (t.parentNode !== host) { host.appendChild(t); void t.offsetWidth; }
   t.textContent = msg; t.classList.add('show');
   clearTimeout(toast.h); toast.h = setTimeout(() => t.classList.remove('show'), ms);
 }
@@ -259,6 +262,18 @@ function needAsset(id) {
     setTimeout(() => inflight.delete(id), 8000);
   });
 }
+// 수업에 들어오면, 아직 안 펼쳐 본 쪽의 그림도 미리 받아 둬요. 안 그러면 수업이 끝난 뒤 숙제할 때 문제지가 안 떠요
+let fetchT = 0;
+function fetchImages() {
+  clearTimeout(fetchT);
+  fetchT = setTimeout(async () => {
+    for (const id of usedImages()) {
+      if (!S.connected) return;
+      if (S.assets[id] || inflight.has(id) || await DB.get('assets', id)) continue;
+      Net.send({ t: 'need', id }, true); await new Promise((r) => setTimeout(r, 250));
+    }
+  }, 2000);
+}
 async function loadMaterials(force) {
   if (S.mats && !force) return S.mats;
   try {
@@ -348,13 +363,23 @@ function doOp(nb, op, inv) {
   updateUndo();
 }
 function pushHistory(nb, op, inv) { S.undo.push({ nb, op, inv }); S.redo = []; updateUndo(); }
+// 쪽을 지우기 직전의 모습을 담아 둠. 처음 담은 모습으로 되살리면 그사이 상대가 쓴 필기가 사라져요
+function keepPages(nb, op, back) {
+  const list = (o) => (o.k === 'batch' ? o.ops : [o]);
+  for (const o of list(op)) if (o.k === 'pageDel') {
+    const pg = C.findPage(S.doc, nb, o.id), add = list(back).find((x) => x.k === 'pageAdd' && x.page.id === o.id);
+    if (pg && add) add.page = C.clone(pg);
+  }
+}
 function undo() {
   const e = S.undo.pop(); if (!e) return;
+  keepPages(e.nb, e.inv, e.op);
   applyAny(e.nb, e.inv, false); Net.send({ t: 'op', nb: e.nb, op: e.inv });
   S.redo.push(e); clearSel(); updateUndo();
 }
 function redo() {
   const e = S.redo.pop(); if (!e) return;
+  keepPages(e.nb, e.op, e.inv);
   applyAny(e.nb, e.op, false); Net.send({ t: 'op', nb: e.nb, op: e.op });
   S.undo.push(e); clearSel(); updateUndo();
 }
@@ -440,7 +465,7 @@ function strokePath(s) {
   if (c && c.n === s.pts.length && c.size === s.size) return c.path;
   let path;
   if (trueInk(s)) { path = new Path2D(); inkSegments(s, s.pts, 0, s.pts.length - 1, path, true); }
-  else path = outlinePath(getStroke(s.pts, strokeOpts(s, true)));
+  else path = s.shape ? shapePath(s) : outlinePath(getStroke(s.pts, strokeOpts(s, true)));
   pathCache.set(s.id, { n: s.pts.length, size: s.size, path });
   return path;
 }
@@ -449,6 +474,17 @@ function fillStroke(ctx, s, path) {
     ctx.save(); ctx.globalAlpha = 0.42; ctx.globalCompositeOperation = 'multiply';
     ctx.fillStyle = s.color; ctx.fill(path); ctx.restore();
   } else { ctx.fillStyle = s.color; ctx.fill(path); }
+}
+// 도형은 점을 곧게 이어 끝까지 같은 굵기로 그려요 (모서리가 뭉개지거나 닫힌 곳이 벌어지지 않게)
+function shapePath(s) {
+  const p = new Path2D(), r = s.size / 2, P = s.pts;
+  P.forEach((b, i) => {
+    inkDisc(p, b[0], b[1], r);
+    const a = P[i - 1], d = a ? Math.hypot(b[0] - a[0], b[1] - a[1]) : 0; if (d < 1e-6) return;
+    const x = -(b[1] - a[1]) / d * r, y = (b[0] - a[0]) / d * r;
+    p.moveTo(a[0] - x, a[1] - y); p.lineTo(b[0] - x, b[1] - y); p.lineTo(b[0] + x, b[1] + y); p.lineTo(a[0] + x, a[1] + y); p.closePath();
+  });
+  return p;
 }
 const liveInk = new WeakMap();
 function drawLiveStroke(ctx, s, extra) {
@@ -465,6 +501,7 @@ function drawLiveStroke(ctx, s, extra) {
     ctx.fill(tail);
     return;
   }
+  if (s.shape) return fillStroke(ctx, s, shapePath(s));
   const pts = extra && extra.length ? s.pts.concat(extra) : s.pts;
   fillStroke(ctx, s, outlinePath(getStroke(pts, strokeOpts(s, false))));
 }
@@ -916,7 +953,7 @@ class Board {
     if (this.active && this.active.touch) { if (this.justBegan()) this.cancelActive(); else this.commitActive(); }
     this.pan = null;   // 보기만 하는 노트에서 첫 손가락이 시작한 끌기. 남겨 두면 손을 떼도 '끄는 중'으로 남아요
     if (this.lasso) { this.lasso = null; this.dirty = true; }
-    if (this.erase) this.endErase();
+    if (this.erase) { this.endErase(); this.hover = null; }
     if (this.toolPtr && this.toolPtr.tool === 'hard') this.toolPtr = null;
     this.startGesture();
   }
@@ -955,7 +992,7 @@ class Board {
         size: isHl ? S.hl.size : S.pen.size, style: isHl ? undefined : S.pen.style, sim: sim || undefined,
         pts: [[C.round2(w.x), C.round2(w.y - l.y), pr]],
       };
-      this.active = { pid: l.p.id, s, ptr: e.pointerId, touch, sent: 0, t0: performance.now(), still: { sx: pos.sx, sy: pos.sy, t: performance.now() }, snapped: null };
+      this.active = { pid: l.p.id, s, ptr: e.pointerId, touch, sent: 0, t0: performance.now(), still: { sx: pos.sx, sy: pos.sy, t: performance.now(), n: 1 }, snapped: null };
       this.armHold();
       this.dirty = true;
       return;
@@ -988,24 +1025,41 @@ class Board {
       this.dirty = true;
     }
   }
-  armHold() {
+  // 펜이 거의 멈춰 있으면 도형으로 바꿔 봄 (손 떨림 몇 점은 멈춘 것으로 봐요)
+  armHold(ms = 500) {
     clearTimeout(this.holdT);
     if (!S.opt.snap || !this.active || this.active.snapped) return;
-    this.holdT = setTimeout(() => this.trySnap(), 600);
+    this.holdT = setTimeout(() => this.trySnap(), ms);
   }
   trySnap() {
     const a = this.active; if (!a || a.snapped || a.s.pts.length < 6) return;
-    const sh = C.recognizeShape(a.s.pts);
+    // 멈춘 동안 떨린 점들은 한 점으로 모아서 봐요
+    const rest = a.s.pts.slice(a.still.n - 1), end = [0, 1].map((k) => rest.reduce((t, p) => t + p[k], 0) / rest.length);
+    const sh = C.recognizeShape(a.s.pts.slice(0, a.still.n - 1).concat([end]));
     if (!sh) return;
-    a.snapped = sh; a.raw = a.s.pts; a.rawSim = a.s.sim; a.snapAt = { sx: a.still.sx, sy: a.still.sy };
-    a.s.pts = sh.pts; a.s.shape = sh.type; a.s.sim = undefined;
+    const b = C.bbox(a.s.pts), held = performance.now() - a.still.t, need = C.snapWait(sh.type, Math.hypot(b.x1 - b.x0, b.y1 - b.y0) * this.cam.z);
+    if (need === Infinity) return;
+    if (held < need - 20) return this.armHold(need - held);
+    a.snapped = sh; a.snapAt = end;
+    a.s.pts = sh.pts; a.s.shape = sh.type; a.s.sim = undefined; this.pred = null;
+    a.sent = 0; this.sendLive();
     if (navigator.vibrate) try { navigator.vibrate(8); } catch {}
+    this.dirty = true;
+  }
+  // 도형으로 바뀐 뒤 떼지 않고 움직이면 크기와 방향을 바꿈. 펜을 뗄 때 살짝 밀리는 정도는 무시해요
+  dragSnap(w, l) {
+    const a = this.active, f = a.snapAt, dx = w.x - f[0], dy = w.y - l.y - f[1], d = Math.hypot(dx, dy) * this.cam.z, slop = a.touch ? 12 : 8;
+    if (!a.adjust && d <= slop) return;
+    a.adjust = true;
+    const k = Math.min(1, Math.max(0, d - slop) / (slop * 2));   // 갑자기 튀지 않고 곧 펜을 따라잡게
+    a.s.pts = C.dragShape(a.snapped, f, [f[0] + dx * k, f[1] + dy * k]);
+    a.sent = 0; this.sendLive();
     this.dirty = true;
   }
   move(e) {
     const pos = this.evPos(e);
     if (e.pointerType === 'pen' && S.penDownAt <= S.penUpAt) { S.penHoverAt = performance.now(); S.penBtnAt = e.buttons && !(e.pressure > 0) ? S.penHoverAt : 0; }   // 눌린 힘이 있으면 버튼이 아니라 펜촉이 닿은 거예요
-    if (e.pointerType !== 'touch') {
+    if (e.pointerType !== 'touch' || (this.erase && this.erase.ptr === e.pointerId)) {
       const show = S.tool === 'eraser' || this.erase;
       if (show) { this.hover = pos; this.dirty = true; }
     }
@@ -1022,18 +1076,7 @@ class Board {
     const list = evs.length ? evs : [e];
     if (this.active && this.active.ptr === e.pointerId) {
       const a = this.active, l = this.layOf(a.pid); if (!l) return;
-      if (a.snapped && a.snapped.type !== 'line' && Math.hypot(pos.sx - a.snapAt.sx, pos.sy - a.snapAt.sy) > 14) {
-        // 도형으로 바뀐 뒤 펜을 계속 움직이면 원래 필기로 되돌림
-        a.s.pts = a.raw; a.s.sim = a.rawSim; delete a.s.shape; a.snapped = null; a.sent = 0;
-      }
-      if (a.snapped) {
-        if (a.snapped.type === 'line') {
-          const w = this.toWorld(pos.sx, pos.sy);
-          a.s.pts = C.lineShape(a.snapped.a, [w.x, w.y - l.y]);
-          this.dirty = true;
-        }
-        return;
-      }
+      if (a.snapped) return this.dragSnap(this.toWorld(pos.sx, pos.sy), l);
       for (const ev of list) {
         const p = this.evPos(ev), w = this.toWorld(p.sx, p.sy);
         const pr = a.s.sim ? 0.5 : (ev.pressure || 0.5);
@@ -1045,7 +1088,7 @@ class Board {
       // 예측 점으로 지연 줄이기
       const pe = e.getPredictedEvents ? e.getPredictedEvents() : [];
       this.pred = pe.slice(0, 2).map((ev) => { const p = this.evPos(ev), w = this.toWorld(p.sx, p.sy); return [w.x, w.y - l.y, a.s.pts[a.s.pts.length - 1][2]]; });
-      if (Math.hypot(pos.sx - a.still.sx, pos.sy - a.still.sy) > 3) { a.still = { sx: pos.sx, sy: pos.sy, t: performance.now() }; this.armHold(); }
+      if (Math.hypot(pos.sx - a.still.sx, pos.sy - a.still.sy) > (a.touch ? 9 : 6)) { a.still = { sx: pos.sx, sy: pos.sy, t: performance.now(), n: a.s.pts.length }; this.armHold(); }
       clearTimeout(this.predT);
       if (this.pred.length) this.predT = setTimeout(() => { if (this.pred && this.pred.length) { this.pred = null; this.dirty = true; } }, 40);
       this.sendLive();
@@ -1057,7 +1100,7 @@ class Board {
       return;
     }
     if (this.lasso && this.lasso.ptr === e.pointerId) {
-      const w = this.toWorld(pos.sx, pos.sy), l = this.layOf(this.lasso.pid);
+      const w = this.toWorld(pos.sx, pos.sy), l = this.layOf(this.lasso.pid); if (!l) return;   // 그사이 상대가 이 쪽을 지웠어요
       this.lasso.pts.push([w.x, w.y - l.y]); this.dirty = true; return;
     }
     if (this.drag && this.drag.ptr === e.pointerId) {
@@ -1144,7 +1187,9 @@ class Board {
       const d = this.drag; this.drag = null;
       const ids = [...this.sel.ids];
       const moved = d.m.some((v, i) => Math.abs(v - [1, 0, 0, 1, 0, 0][i]) > 0.01);
-      if (moved) doOp(this.nb, { k: 'xf', p: this.sel.pid, ids, m: d.m.map(C.round2) }, { k: 'xf', p: this.sel.pid, ids, m: C.invertMatrix(d.m.map(C.round2)) });
+      // 배율을 소수 둘째 자리로 자르면 손을 떼는 순간 필기가 몇 칸 튀어요
+      const m = d.m.map((v) => Math.round(v * 1e6) / 1e6);
+      if (moved) doOp(this.nb, { k: 'xf', p: this.sel.pid, ids, m }, { k: 'xf', p: this.sel.pid, ids, m: C.invertMatrix(m) });
       this.dirtyBase = true;
     }
   }
@@ -1174,12 +1219,13 @@ class Board {
     this.active = null; this.pred = null; this.dirty = true;
   }
   sendLive() {
-    const a = this.active;
-    const now = performance.now();
-    if (now - (a.lastSend || 0) < 33) return;
+    const a = this.active; if (!a) return;
+    const now = performance.now(), gap = a.snapped ? 50 : 33;
+    clearTimeout(this.liveT);
+    if (now - (a.lastSend || 0) < gap) { if (a.snapped) this.liveT = setTimeout(() => this.sendLive(), gap); return; }   // 도형은 마지막 모양까지 꼭 보내요
     a.lastSend = now;
     const msg = { t: 'live', nb: this.nb, p: a.pid, id: a.s.id, from: a.sent, a: a.s.pts.slice(a.sent) };
-    if (a.sent === 0) msg.s = { tool: a.s.tool, color: a.s.color, size: a.s.size, style: a.s.style, sim: a.s.sim, by: a.s.by };
+    if (a.sent === 0) msg.s = { tool: a.s.tool, color: a.s.color, size: a.s.size, style: a.s.style, sim: a.s.sim, by: a.s.by, shape: a.s.shape };
     a.sent = a.s.pts.length;
     Net.send(msg, true);
   }
@@ -1241,8 +1287,10 @@ function currentPenColor(nb) {
   if (S.role === 's' && nb === 't') return S.penColor.q;
   return S.penColor[nb];
 }
-function setPenColor(nb, c) {
-  if (S.role !== 's' && nb === 's') S.penColor.corr = c; else if (S.role === 's' && nb === 't') S.penColor.q = c; else S.penColor[nb] = c;
+// 고른 색은 이 기기가 쓰는 두 노트에 모두 바로 적용돼요. 노트마다 따로 두면 나란히 볼 때 옆 노트에는 예전 색으로 써져서 한 번 더 골라야 했어요
+// (한 번도 안 골랐으면 첨삭은 빨강, 질문은 보라)
+function setPenColor(c) {
+  if (S.role === 's') S.penColor.s = S.penColor.q = c; else S.penColor.t = S.penColor.corr = c;
   LS.set('penColor', S.penColor);
 }
 
@@ -1344,6 +1392,7 @@ function renderTabs() {
   $('#corrBtn').hidden = !(activeNb === 's');
   $('#corrBtn').textContent = S.hideCorr ? '첨삭 보기' : '첨삭 숨기기';
   $('#splitBtn').classList.toggle('on', S.split);
+  renderToolOptions();   // 지금 노트에 쓰일 색이 늘 막대에 보이게
 }
 function updatePageBar() {
   const b = S.active; if (!b) return;
@@ -1486,8 +1535,43 @@ function renderToolOptions() {
   } else if (S.tool === 'hard') {
     colors = `<button class="chip" id="hardList">모아 보기 ${C.hardList(S.doc).length}</button><span class="tool-tip">문제 옆을 눌러요. 누를 때마다 조금 → 어려움 → 많이 → 지움. 학생에게는 안 보여요</span>`;
   }
+  // 달라졌을 때만 다시 그려요 (누르고 있는 단추가 사라지지 않게)
+  if (renderToolOptions.was === colors + sizes) return;
+  renderToolOptions.was = colors + sizes;
   $('#colors').innerHTML = colors; $('#colors').hidden = !colors;
   $('#sizes').innerHTML = sizes; $('#sizes').hidden = !sizes;
+}
+// ---------- 단추 누르기 ----------
+// 브라우저는 누른 채 조금 미끄러지거나, 손바닥이 화면에 닿아 있거나, 누르는 사이 단추가 다시 그려지면 '눌렀다'고 알려 주지 않아요.
+// 그래서 막대의 단추는 뗀 자리를 직접 보고 눌러 줘요. 도구 막대를 옆으로 넘기는 것도 여기서 해요 (style.css의 touch-action:none)
+const TAP_ZONES = '#top, #tools, #pageBar, #selBar, #swapBtn', TAP_SLOP = 24;
+function bindTaps() {
+  const downs = new Map(); let skip = false;
+  const penBusy = () => S.penDownAt > S.penUpAt || performance.now() - S.penUpAt < 400;
+  // 다시 그려진 단추면 새로 생긴 같은 단추를 찾음
+  const same = (t) => (t.b.isConnected ? t.b : $$('button', t.z).find((x) => x.id === t.b.id && JSON.stringify(x.dataset) === JSON.stringify(t.b.dataset)));
+  document.addEventListener('pointerdown', (e) => {
+    skip = false; downs.delete(e.pointerId);
+    const z = e.button === 0 && e.target.closest && e.target.closest(TAP_ZONES); if (!z) return;
+    if (e.pointerType === 'touch' && (penBusy() || e.width > 60)) return;   // 쓰는 중에 닿은 손바닥
+    downs.set(e.pointerId, { z, b: e.target.closest('button'), x: e.clientX, y: e.clientY, at: performance.now(), left: z.scrollLeft, moved: false });
+  }, true);
+  document.addEventListener('pointermove', (e) => {
+    const t = downs.get(e.pointerId); if (!t) return;
+    const dx = e.clientX - t.x;
+    if (Math.hypot(dx, e.clientY - t.y) > TAP_SLOP) t.moved = true;
+    if (t.moved && e.pointerType !== 'mouse' && t.z.id === 'tools') t.z.scrollLeft = t.left - dx;
+  }, true);
+  document.addEventListener('pointerup', (e) => {
+    const t = downs.get(e.pointerId); downs.delete(e.pointerId);
+    if (!t || !t.b || t.moved || performance.now() - t.at > 1500) return;
+    if (e.pointerType === 'touch' && (penBusy() || S.penDownAt > t.at)) return;
+    const b = same(t); if (!b) return;
+    skip = true; b.click();
+  }, true);
+  document.addEventListener('pointercancel', (e) => downs.delete(e.pointerId), true);
+  // 위에서 이미 눌러 준 단추를 브라우저가 한 번 더 누르지 않게
+  document.addEventListener('click', (e) => { if (skip && e.isTrusted && e.detail) { skip = false; e.stopPropagation(); e.preventDefault(); } }, true);
 }
 // 선생님도 처음부터 나란히 보게 바뀌어서, 예전에 저장된 선생님 값은 한 번 무시해요
 const splitKey = (role) => role === 't' ? 'split2.t' : 'split.' + role;
@@ -1500,13 +1584,12 @@ function bindToolbar() {
   $('#colors').addEventListener('click', (e) => {
     if (e.target.id === 'hardList') return hardPop(e.target);
     const c = e.target.closest('[data-c]'), em = e.target.closest('[data-em]');
-    const nb = S.active ? S.active.nb : S.showNb;
-    if (c) { if (S.tool === 'pen') setPenColor(nb, c.dataset.c); else { S.hl.color = c.dataset.c; LS.set('hl', S.hl); } renderToolOptions(); }
+    if (c) { if (S.tool === 'pen') setPenColor(c.dataset.c); else { S.hl.color = c.dataset.c; LS.set('hl', S.hl); } renderToolOptions(); }
     if (em) { S.eraser.mode = em.dataset.em; LS.set('eraser', S.eraser); renderToolOptions(); }
   });
-  $('#colors').addEventListener('change', (e) => {
-    if (e.target.type === 'color') { setPenColor(S.active ? S.active.nb : S.showNb, e.target.value); renderToolOptions(); }
-  });
+  // 색판을 연 채 바로 쓰기 시작해도 고른 색으로 써지게, 고르는 동안에도 적용해요 (단추는 색판이 닫힌 뒤에 다시 그려요)
+  $('#colors').addEventListener('input', (e) => { if (e.target.type === 'color') setPenColor(e.target.value); });
+  $('#colors').addEventListener('change', (e) => { if (e.target.type === 'color') { setPenColor(e.target.value); renderToolOptions(); } });
   $('#sizes').addEventListener('click', (e) => {
     const s = e.target.closest('[data-s]');
     if (s) {
@@ -1585,9 +1668,11 @@ function addPages(b, pages) {
 function deletePage() {
   const b = S.active; if (!b || !canPage(b.nb)) return;
   if (b.lay.length <= 1) return toast('마지막 한 장은 지울 수 없어요');
-  const i = b.currentIndex(), pg = C.clone(b.lay[i].p);
+  const i = b.currentIndex(), id = b.lay[i].p.id;
   confirmDlg(`${i + 1}쪽을 지울까요?`, '실행 취소로 되돌릴 수 있어요.', '지우기', () => {
-    doOp(b.nb, { k: 'pageDel', id: pg.id }, { k: 'pageAdd', i, page: pg });
+    const pages = S.doc.nb[b.nb].pages, at = pages.findIndex((p) => p.id === id);   // 묻는 사이 상대가 쓰거나 쪽을 바꿨을 수 있어요
+    if (at < 0 || pages.length <= 1) return;
+    doOp(b.nb, { k: 'pageDel', id }, { k: 'pageAdd', i: at, page: C.clone(pages[at]) });
   });
 }
 function setBackground(b, tpl) {
@@ -1966,10 +2051,11 @@ async function exportPDF() {
     await saveFile(pdf.output('blob'), `${S.room}-${nbName(b.nb)}.pdf`);
   } catch (err) { console.error(err); toast('PDF를 만들지 못했어요: ' + (err.message || err), 4000); }
 }
-function exportJSON() {
-  const used = new Set();
-  for (const nb of ['t', 's']) for (const p of S.doc.nb[nb].pages) if (p.img) used.add(p.img);
-  const assets = {}; for (const id of used) if (S.assets[id] && !id.startsWith(MAT)) assets[id] = S.assets[id];
+// 노트에 든 사진·PDF 쪽 그림 (교재 폴더 것은 빼고)
+const usedImages = () => [...new Set(['t', 's'].flatMap((nb) => S.doc.nb[nb].pages.map((p) => p.img)).filter((id) => id && !id.startsWith(MAT)))];
+async function exportJSON() {
+  // 이번에 아직 안 펼쳐 본 쪽의 그림은 저장소에서 꺼내 담아요
+  const assets = {}; for (const id of usedImages()) { const d = S.assets[id] || await DB.get('assets', id); if (d) assets[id] = d; }
   saveFile(new Blob([JSON.stringify({ app: 'yjnote', v: 1, room: S.room, doc: S.doc, assets })], { type: 'application/json' }), `${S.room}-수업노트.json`);
 }
 function importJSON() {
@@ -2160,7 +2246,7 @@ async function inviteDialog() {
 function helpDialog() {
   dialog(`<h3>사용법</h3><div class="help">
     <p><b>펜 고르기</b> 펜을 한 번 더 누르면 만년필·볼펜·붓펜과 굵기를 고를 수 있어요.</p>
-    <p><b>도형·곡선</b> 직선, 원, 사각형, 삼각형, 원호, 포물선, 물결선을 그리고 펜을 잠깐 멈추면 반듯해져요. 다시 움직이면 원래대로 돌아와요.</p>
+    <p><b>도형·곡선</b> 직선, 화살표, 원, 타원, 삼각형, 사각형, 오각형, 육각형, 꺾은선, 포물선, 곡선을 그리고 펜을 떼지 않은 채 잠깐 멈추면 반듯해져요. 그대로 끌면 크기와 방향이 바뀌고, 선은 끝이 펜을 따라와요. 되돌리기를 누르면 지워져요.</p>
     <p><b>문질러 지우기</b> 설정에서 켜면, 펜으로 글씨 위를 여러 번 왔다 갔다 문질러 지울 수 있어요. 처음에는 꺼져 있어요.</p>
     <p><b>직전 도구</b> 화면 아래 동그란 버튼을 누르면 바로 전 도구(펜 ↔ 지우개 등)로 바뀌어요. 키보드는 X예요.</p>
     <p><b>실행 취소</b> 도구 막대의 화살표 버튼을 눌러요. 키보드는 Ctrl+Z예요. 손가락 탭으로는 취소되지 않아요.</p>
@@ -2487,6 +2573,8 @@ function bindVideo() {
     S.vSound = true; $('#unmuteBtn').hidden = true;
     for (const v of $$('#remoteV, #vTiles video')) if (v.srcObject) { v.muted = false; v.play().catch(() => {}); }
   };
+  // 화면 공유처럼 옆으로 긴 영상은 양옆이 잘리지 않게 다 보여 줘요
+  const rv = $('#remoteV'); rv.addEventListener('resize', () => { rv.style.objectFit = rv.videoWidth > rv.videoHeight * 1.5 ? 'contain' : ''; });
   $('#vFold').onclick = () => foldVideo(!$('#video').classList.contains('fold'));
   $('#vSize').onclick = () => { const v = $('#video'); const order = ['v-s', 'v-m', 'v-l']; const i = order.findIndex((c) => v.classList.contains(c)); v.classList.remove(...order); v.classList.add(order[(i + 1) % 3]); requestAnimationFrame(clampVideo); };
   // 영상 창 끌어서 옮기기
@@ -2754,6 +2842,11 @@ const Net = {
     const it = this.admitQ.shift(); if (!it) return;
     if (it.up) { this.admitting = it; return this.pickNote(it); }
     if (!it.c.open || !this.cands.has(it.c)) return this.nextAdmit();
+    // 숙제 정답을 적는 창은 닫으면 적던 것이 사라져요. 다 적고 닫을 때까지 기다려요
+    if ($('#dlg').open && $('#dlg #hwK')) {
+      this.admitQ.unshift(it); toast(`${it.m.name} 님이 들어오려고 해요. 이 창을 닫으면 물어볼게요`, 2500);
+      clearTimeout(this.admitT); this.admitT = setTimeout(() => this.nextAdmit(), 2000); return;
+    }
     this.admitting = it;
     const cur = this.names().join(', '), name = it.m.name;
     if (it.m.role === 'v') {
@@ -3174,7 +3267,7 @@ function onMessage(m, c = null) {
       inflight.clear(); pathCache.clear(); boxCache.clear();
       for (const b of S.boards) { b.relayout(); b.checkSel(); }
       // 들어오거나 다시 이어진 기기는 자기 화면을 알리지 않고, 곧이어 오는 '지금 보는 곳'에 맞춰요
-      Sync.docChanged(); scheduleSave(); updatePageBar(); renderHw();
+      Sync.docChanged(); scheduleSave(); updatePageBar(); renderHw(); fetchImages();
       if (S.role === 'v') break;
       Net.raw({ t: 'media', mic: V.micOn, cam: V.camOn });
       if (S.askOn) Net.raw({ t: 'ask', on: true });
@@ -3222,6 +3315,7 @@ function onMessage(m, c = null) {
         if (b.nb !== m.nb) continue;
         let lv = b.live.get(m.id);
         if (!lv) { if (!m.s) continue; lv = { pid: m.p, s: { ...m.s, pts: [] } }; b.live.set(m.id, lv); }
+        else if (m.s && !m.from) lv.s = { ...m.s, pts: [] };   // 쓰던 획이 도형으로 바뀜
         lv.s.pts.length = Math.min(lv.s.pts.length, m.from);
         lv.s.pts.push(...m.a); lv.t = Date.now();
         b.dirty = true;
@@ -3300,7 +3394,8 @@ let spaceDown = false;
 function bindKeys() {
   addEventListener('keydown', (e) => {
     if (e.target.tagName === 'INPUT' || $('#dlg').open) return;
-    const k = e.key.toLowerCase(), mod = e.ctrlKey || e.metaKey;
+    // 한글 자판이면 P를 눌러도 'ㅔ'로 와요. 이때는 자판의 자리로 알아봐요
+    const at = /^Key([A-Z])$/.exec(e.code || ''), k = (at && !/^[a-z]$/i.test(e.key) ? at[1] : e.key).toLowerCase(), mod = e.ctrlKey || e.metaKey;
     if (mod && k === 'z') { e.preventDefault(); e.shiftKey ? redo() : undo(); }
     else if (mod && k === 'y') { e.preventDefault(); redo(); }
     else if (mod && k === 'c' && selBoard()) { e.preventDefault(); selAction('copy'); }
@@ -3406,6 +3501,11 @@ function takenDialog() {
   });
 }
 
+// 수업 중에는 화면이 저절로 꺼지지 않게 (지원하지 않는 기기에서는 그냥 넘어가요)
+async function keepAwake() {
+  if (document.visibilityState === 'hidden' || !navigator.wakeLock) return;
+  try { await navigator.wakeLock.request('screen'); } catch {}
+}
 async function enter(role, room) {
   S.role = role; S.room = room;
   document.body.classList.toggle('is-t', role === 't');
@@ -3433,7 +3533,7 @@ async function enter(role, room) {
   // 나란히 보기: 이 기기에서 마지막에 고른 대로. 처음이면 태블릿·PC에서는 켜진 채로 (휴대폰은 좁아서 꺼 둬요)
   S.split = LS.get(splitKey(role), null) ?? Math.min(innerWidth, innerHeight) >= 560;
   if (S.hwMode) { S.split = false; document.body.classList.add('hw-mode'); }
-  ensureHw(); bindToolbar(); bindVideo(); bindKeys(); updateAsk();
+  ensureHw(); bindToolbar(); bindTaps(); bindVideo(); bindKeys(); updateAsk();
   startSync(); buildBoards(); updateUndo();
   if (Sync.last && !S.hwMode && !S.split && role !== 's') goNb(Sync.last);
   // 보조 화면이 PC면 마우스로 끌다 잘못 써지지 않게 '이동'부터 시작해요
@@ -3452,6 +3552,7 @@ async function enter(role, room) {
   Net.start();
   if (role === 't' && !saved) setTimeout(inviteDialog, 600);
   addEventListener('pagehide', () => { hwFlush(); saveNow(); saveViews(); });
+  keepAwake(); document.addEventListener('visibilitychange', keepAwake);
   document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'hidden') { saveNow(); saveViews(); } });
   addEventListener('beforeunload', () => { saveNow(); });
   // 태블릿을 돌리면 좌우 ↔ 위아래로 바뀌어요 (style.css). 폭이 달라지니 다시 맞춰요

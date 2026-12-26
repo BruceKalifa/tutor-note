@@ -4,6 +4,7 @@
 진짜 펜·손가락·마우스 입력으로 확인해요. 설치할 것은 없고(Node 22 이상과 크롬만), 바깥 인터넷도 쓰지 않아요.
 
 ```
+node tests/e2e/toolbar.mjs                  # 색·굵기·도구 단추가 한 번에 눌리는지 (손가락·펜·마우스)
 node tests/e2e/run.mjs                      # 이 저장소의 site/
 node tests/e2e/run.mjs <다른 site 폴더>     # 예전 코드와 비교할 때
 node tests/e2e/run.mjs --only=1,2 --mode=split --out=<결과 폴더>

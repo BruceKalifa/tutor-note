@@ -355,7 +355,7 @@ export function splitStroke(s, x, y, r, px = x, py = y) {
   if (cur.length) runs.push(cur);
   if (!hit) return null;
   return runs.filter((r2) => r2.length >= 2 || (r2.length === 1 && s.pts.length === 1))
-    .map((pts) => ({ ...s, id: uid(), pts, shape: undefined }));
+    .map((pts) => ({ ...s, id: uid(), pts }));
 }
 
 export function pointInPoly(x, y, poly) {
@@ -373,7 +373,29 @@ export function strokeInLasso(s, poly) {
   return n / s.pts.length >= 0.6;
 }
 
-// ---------- 도형 인식 (그리고 잠깐 멈추면 반듯하게) ----------
+// ---------- 도형 인식 (그린 뒤 펜을 떼지 않고 멈추면 반듯하게, 삼성노트처럼) ----------
+const TAU = Math.PI * 2, rad = (d) => d * Math.PI / 180;
+const dist = (a, b) => Math.hypot(b[0] - a[0], b[1] - a[1]);
+const mid = (a, b) => [(a[0] + b[0]) / 2, (a[1] + b[1]) / 2];
+const edges = (v) => v.map((p, i) => { const q = v[(i + 1) % v.length]; return { a: Math.atan2(q[1] - p[1], q[0] - p[0]), l: dist(p, q) }; });
+// 두 각의 차이를 period 안에서 가장 작은 값(±)으로
+function turn(a, period = TAU) { return a - Math.round(a / period) * period; }
+function pathLen(pts) { let l = 0; for (let i = 1; i < pts.length; i++) l += dist(pts[i - 1], pts[i]); return l; }
+// 같은 간격의 점으로 다시 찍음. 천천히 그린 곳에 점이 몰려도 판정이 쏠리지 않아요
+function resample(pts, n) {
+  const step = pathLen(pts) / n, out = [pts[0]];
+  if (!(step > 0)) return out;
+  let need = step;
+  for (let i = 1; i < pts.length; i++) {
+    let p = pts[i - 1]; const q = pts[i]; let d = dist(p, q);
+    while (d >= need) { const t = need / d; p = [p[0] + (q[0] - p[0]) * t, p[1] + (q[1] - p[1]) * t]; out.push(p); d -= need; need = step; }
+    need -= d;
+  }
+  const z = pts[pts.length - 1];
+  if (dist(out[out.length - 1], z) > step * 0.5) out.push(z); else out[out.length - 1] = z;
+  return out;
+}
+
 function rdp(pts, eps) {
   if (pts.length < 3) return pts.slice();
   let dmax = 0, idx = 0;
@@ -403,88 +425,255 @@ function densify(poly, step = 4, closed = false) {
   return out;
 }
 
-export function lineShape(a, b) { return densify([a, b]); }
+// 가로·세로에 아주 가까운 선은 딱 맞춤
+export function lineShape(a, b) {
+  const an = Math.atan2(b[1] - a[1], b[0] - a[0]), off = turn(an, Math.PI / 2);
+  if (Math.abs(off) < rad(2.5)) b = Math.abs(b[0] - a[0]) > Math.abs(b[1] - a[1]) ? [b[0], a[1]] : [a[0], b[1]];
+  return densify([a, b]);
+}
+// 화살표: 몸통 → 끝 → 양쪽 날개를 한 번에 이어 그린 모양
+function arrowShape(a, tip, head) {
+  const l = lineShape(a, tip), t = l[l.length - 1], an = Math.atan2(t[1] - a[1], t[0] - a[0]);
+  const h = Math.min(head, Math.max(4, dist(a, t) * 0.45));
+  const w = [1, -1].map((s) => [t[0] - h * Math.cos(an + s * rad(28)), t[1] - h * Math.sin(an + s * rad(28))]);
+  return l.concat(densify([t, w[0], t, w[1]]).slice(1));
+}
+function ellipseShape(cx, cy, rx, ry, th) {
+  const n = Math.max(72, Math.round((rx + ry) * 0.6)), c = Math.cos(th), s = Math.sin(th), e = [];
+  for (let i = 0; i <= n; i++) { const t = (i / n) * TAU, x = rx * Math.cos(t), y = ry * Math.sin(t); e.push([round2(cx + x * c - y * s), round2(cy + x * s + y * c), 0.5]); }
+  return e;
+}
 
 export function recognizeShape(raw) {
   if (raw.length < 4) return null;
-  const pts = raw.map((p) => [p[0], p[1]]);
-  const b = bbox(pts);
-  const w = b.x1 - b.x0, h = b.y1 - b.y0, diag = Math.hypot(w, h);
+  const all = raw.map((p) => [p[0], p[1]]);
+  const b = bbox(all), diag = Math.hypot(b.x1 - b.x0, b.y1 - b.y0);
   if (diag < 12) return null;
-  const a = pts[0], z = pts[pts.length - 1];
-  const len = Math.hypot(z[0] - a[0], z[1] - a[1]);
+  const pts = resample(all, 96);
+  const a = pts[0], z = pts[pts.length - 1], len = dist(a, z), path = pathLen(pts);
   let maxDev = 0;
   for (const p of pts) maxDev = Math.max(maxDev, distSeg(p[0], p[1], a[0], a[1], z[0], z[1]));
-  if (len > diag * 0.85 && maxDev < Math.max(6, len * 0.08)) {
-    return { type: 'line', pts: densify([a, z]), a, b: z };
+  if (len > diag * 0.85 && path < len * 1.35 && maxDev < Math.max(4, len * 0.07)) return { type: 'line', pts: lineShape(a, z), a, b: z };
+  if (path > diag * 1.6) { const ring = closeRing(pts, diag); if (ring) return closedShape(ring, diag); }
+  return openShape(pts, diag, path);
+}
+
+// 끝이 시작점과 만났는지 보고, 지나쳐 겹치거나 삐져나온 끝은 잘라 냄
+function closeRing(pts, diag) {
+  const n = pts.length, k = Math.floor(n * 0.15);
+  let best = null;
+  for (let i = 0; i <= k; i++) for (let j = n - 1 - k; j < n; j++) {
+    const d = dist(pts[i], pts[j]), score = d + (i + n - 1 - j) * diag * 0.004;
+    if (!best || score < best.score) best = { score, d, i, j };
   }
-  let path = 0;
-  for (let i = 1; i < pts.length; i++) path += Math.hypot(pts[i][0] - pts[i - 1][0], pts[i][1] - pts[i - 1][1]);
-  const closed = len < diag * 0.3 && path > diag * 1.6;
-  if (closed) {
-    const ring = pts.concat([pts[0]]);
-    let v = rdp(ring, diag * 0.085);
-    v = v.slice(0, -1);
-    // 시작점 근처 중복 꼭짓점 정리
-    const merged = [];
-    for (const p of v) if (!merged.some((q) => Math.hypot(q[0] - p[0], q[1] - p[1]) < diag * 0.12)) merged.push(p);
-    const cx = (b.x0 + b.x1) / 2, cy = (b.y0 + b.y1) / 2;
-    let rx = w / 2, ry = h / 2;
-    // 타원과 다각형 중 실제 필기에 더 가까운 쪽을 고름
-    let ellErr = 0;
-    for (const p of pts) ellErr += Math.abs(Math.hypot((p[0] - cx) / Math.max(rx, 1), (p[1] - cy) / Math.max(ry, 1)) - 1) * (rx + ry) / 2;
-    ellErr /= pts.length;
-    if (merged.length === 3 || merged.length === 4) {
-      let polyErr = 0;
-      for (const p of pts) {
-        let m = Infinity;
-        for (let i = 0; i < merged.length; i++) { const a2 = merged[i], b2 = merged[(i + 1) % merged.length]; m = Math.min(m, distSeg(p[0], p[1], a2[0], a2[1], b2[0], b2[1])); }
-        polyErr += m;
-      }
-      polyErr /= pts.length;
-      if (polyErr < ellErr * 0.8) {
-        if (merged.length === 3) return { type: 'triangle', pts: densify(merged, 4, true) };
-        let axis = true;
-        for (let i = 0; i < 4; i++) {
-          const p = merged[i], q = merged[(i + 1) % 4];
-          const ang = Math.abs(Math.atan2(q[1] - p[1], q[0] - p[0])) % (Math.PI / 2);
-          if (Math.min(ang, Math.PI / 2 - ang) > 0.2) axis = false;
-        }
-        const poly = axis ? [[b.x0, b.y0], [b.x1, b.y0], [b.x1, b.y1], [b.x0, b.y1]] : merged;
-        return { type: 'rect', pts: densify(poly, 4, true) };
-      }
+  if (best.d > diag * 0.22) return null;
+  return resample(pts.slice(best.i, best.j + 1).concat([pts[best.i]]), 96).slice(0, -1);
+}
+
+// 닫힌 선을 n각형으로 봤을 때의 꼭짓점. 변마다 직선을 맞춰 만나는 곳을 꼭짓점으로 삼아서, 모서리를 둥글게 그려도 반듯해요
+function ringCorners(ring, diag, eps) {
+  const n = ring.length;
+  let cx = 0, cy = 0; for (const p of ring) { cx += p[0] / n; cy += p[1] / n; }
+  let s = 0; ring.forEach((p, i) => { if (dist(p, [cx, cy]) > dist(ring[s], [cx, cy])) s = i; });
+  const r = ring.slice(s).concat(ring.slice(0, s + 1));
+  let idx = rdp(r.map((p, i) => [p[0], p[1], i]), eps).map((p) => p[2]).slice(0, -1);
+  for (let again = true; again && idx.length > 3;) {
+    again = false;
+    for (let i = 0; i < idx.length; i++) {
+      const p = r[idx[(i + idx.length - 1) % idx.length]], q = r[idx[i]], u = r[idx[(i + 1) % idx.length]];
+      const bend = Math.abs(turn(Math.atan2(u[1] - q[1], u[0] - q[0]) - Math.atan2(q[1] - p[1], q[0] - p[0])));
+      if (bend < rad(24) || dist(q, u) < diag * 0.1) { idx.splice(dist(q, u) < diag * 0.1 && bend >= rad(24) ? (i + 1) % idx.length : i, 1); again = true; break; }
     }
-    // 타원/원 (너무 삐뚤면 보정하지 않음)
-    if (ellErr > 0.16 * (rx + ry) / 2) return null;
-    if (Math.abs(rx - ry) / Math.max(rx, ry) < 0.18) { rx = ry = (rx + ry) / 2; }
-    const n = Math.max(40, Math.round((rx + ry) * 0.6));
-    const e = [];
-    for (let i = 0; i <= n; i++) {
-      const t = (i / n) * Math.PI * 2;
-      e.push([round2(cx + rx * Math.cos(t)), round2(cy + ry * Math.sin(t)), 0.5]);
-    }
-    return { type: rx === ry ? 'circle' : 'ellipse', pts: e };
   }
-  // 열린 선: 꺾은선(각, 화살표 꺾임), 원호, 포물선 중 실제 필기에 가장 가까운 것
+  if (idx.length < 3 || idx.length > 6) return null;
+  if (idx.length > 4 && idx.reduce((t, k, i) => t + Math.min(1, sharp(r.slice(0, n), k, r[idx[(i + idx.length - 1) % idx.length]], r[idx[(i + 1) % idx.length]], true)), 0) / idx.length < 0.72) return null;
+  const lines = idx.map((from, i) => {
+    const to = i + 1 < idx.length ? idx[i + 1] : idx[0] + n, c = Math.round((to - from) * 0.15), seg = [];
+    for (let k = from + c; k <= to - c; k++) seg.push(r[k % n]);
+    let mx = 0, my = 0, xx = 0, xy = 0, yy = 0;
+    for (const p of seg) { mx += p[0] / seg.length; my += p[1] / seg.length; }
+    for (const p of seg) { xx += (p[0] - mx) ** 2; xy += (p[0] - mx) * (p[1] - my); yy += (p[1] - my) ** 2; }
+    return { x: mx, y: my, a: Math.atan2(2 * xy, xx - yy) / 2 };
+  });
+  return idx.map((k, i) => {
+    const p = lines[(i + idx.length - 1) % idx.length], q = lines[i], den = Math.sin(q.a - p.a);
+    if (Math.abs(den) < 0.15) return r[k];
+    const t = ((q.x - p.x) * Math.sin(q.a) - (q.y - p.y) * Math.cos(q.a)) / den, v = [p.x + t * Math.cos(p.a), p.y + t * Math.sin(p.a)];
+    return dist(v, r[k]) < diag * 0.12 ? v : r[k];
+  });
+}
+
+// 기울어진 타원까지: Ax²+Bxy+Cy²+Dx+Ey=1 최소제곱 맞춤
+function fitEllipse(pts) {
+  const n = pts.length, b = bbox(pts), mx = (b.x0 + b.x1) / 2, my = (b.y0 + b.y1) / 2, k = Math.max(b.x1 - b.x0, b.y1 - b.y0) / 2;
+  const M = Array.from({ length: 5 }, () => [0, 0, 0, 0, 0]), v = [0, 0, 0, 0, 0];
+  for (const p of pts) { const x = (p[0] - mx) / k, y = (p[1] - my) / k, r = [x * x, x * y, y * y, x, y]; for (let i = 0; i < 5; i++) { v[i] += r[i]; for (let j = 0; j < 5; j++) M[i][j] += r[i] * r[j]; } }
+  const s = solve(M, v); if (!s) return null;
+  const [A, B, C, D, E] = s, den = 4 * A * C - B * B; if (den <= 0) return null;
+  const x = (B * E - 2 * C * D) / den, y = (B * D - 2 * A * E) / den, g = 1 + A * x * x + B * x * y + C * y * y, th = Math.atan2(B, A - C) / 2;
+  const c = Math.cos(th), q = Math.sin(th), l1 = A * c * c + B * c * q + C * q * q, l2 = A * q * q - B * c * q + C * c * c;
+  if (!(g / l1 > 0) || !(g / l2 > 0)) return null;
+  const rx = Math.sqrt(g / l1), ry = Math.sqrt(g / l2); let err = 0;
+  for (const p of pts) { const u = (p[0] - mx) / k - x, w = (p[1] - my) / k - y; const r = Math.hypot(u, w), f = Math.hypot((u * c + w * q) / rx, (-u * q + w * c) / ry); err += Math.abs(r - r / f) / n; }
+  return { err: err * k, cx: mx + x * k, cy: my + y * k, rx: rx * k, ry: ry * k, th };
+}
+
+// 꼭짓점에서 정말 꺾였는지. 둥근 선을 꺾은선으로 잘못 보지 않게, 앞뒤 짧은 구간의 방향 차이를 변끼리의 각과 견줘요 (1이면 뾰족한 모서리)
+function sharp(pts, i, prev, next, closed) {
+  const n = pts.length, at = (k) => pts[closed ? (k + n) % n : Math.max(0, Math.min(n - 1, k))], ang = (a, b) => Math.atan2(b[1] - a[1], b[0] - a[0]);
+  const full = Math.abs(turn(ang(pts[i], next) - ang(prev, pts[i])));
+  return Math.abs(turn(ang(at(i + 2), at(i + 7)) - ang(at(i - 7), at(i - 2)))) / Math.max(0.2, full);
+}
+
+// i에서 j까지가 곧은 변인지 (모서리 바로 옆의 둥글림은 빼고)
+function straight(pts, i, j) {
+  const a = pts[i], b = pts[j], lim = Math.max(1.5, dist(a, b) * 0.063);
+  for (let k = i + 2; k <= j - 2; k++) if (distSeg(pts[k][0], pts[k][1], a[0], a[1], b[0], b[1]) > lim) return false;
+  return true;
+}
+
+function closedShape(ring, diag) {
+  let poly = null;
+  for (const eps of [0.05, 0.075, 0.1]) {
+    const v = ringCorners(ring, diag, diag * eps); if (!v) continue;
+    const err = polyErr(ring, v.concat([v[0]])), score = err * [1, 1.05, 1.5, 1.6][v.length - 3];
+    if (!poly || score < poly.score) poly = { v, err, score };
+  }
+  const ell = fitEllipse(ring); if (!ell && !poly) return null;
+  if (poly && (!ell || poly.score < ell.err) && poly.err < diag * 0.03) { const [type, v] = tidyPoly(poly.v); return { type, pts: densify(v, 4, true) }; }
+  if (!ell) return null;
+  let { cx, cy, rx, ry, th } = ell;
+  if (ell.err > 0.1 * (rx + ry) / 2 || Math.min(rx, ry) < Math.max(rx, ry) * 0.12) return null;
+  if (Math.abs(rx - ry) / Math.max(rx, ry) < 0.18) return { type: 'circle', pts: ellipseShape(cx, cy, (rx + ry) / 2, (rx + ry) / 2, 0) };
+  if (Math.min(rx, ry) > Math.max(rx, ry) * 0.7 && Math.abs(turn(th, Math.PI / 2)) < rad(20)) th = Math.round(th / (Math.PI / 2)) * Math.PI / 2;
+  return { type: 'ellipse', pts: ellipseShape(cx, cy, rx, ry, th) };
+}
+
+// 가로·세로에 가까우면 도형 전체를 살짝 돌려 맞춤
+function level(v, a, lim = 8) {
+  const off = turn(a, Math.PI / 2); if (Math.abs(off) > rad(lim)) return v;
+  let cx = 0, cy = 0; for (const p of v) { cx += p[0] / v.length; cy += p[1] / v.length; }
+  const c = Math.cos(-off), s = Math.sin(-off);
+  return v.map((p) => [cx + (p[0] - cx) * c - (p[1] - cy) * s, cy + (p[0] - cx) * s + (p[1] - cy) * c]);
+}
+function regular(v) {
+  const n = v.length; let cx = 0, cy = 0; for (const p of v) { cx += p[0] / n; cy += p[1] / n; }
+  let r = 0, off = 0; const a0 = Math.atan2(v[0][1] - cy, v[0][0] - cx), dir = Math.sign(turn(Math.atan2(v[1][1] - cy, v[1][0] - cx) - a0)) || 1;
+  v.forEach((p, i) => { r += dist(p, [cx, cy]) / n; off += turn(Math.atan2(p[1] - cy, p[0] - cx) - a0 - dir * i * TAU / n) / n; });
+  const out = v.map((_, i) => { const t = a0 + off + dir * i * TAU / n; return [cx + r * Math.cos(t), cy + r * Math.sin(t)]; });
+  const near = edges(out).sort((p, q) => Math.abs(turn(p.a, Math.PI)) - Math.abs(turn(q.a, Math.PI)))[0];
+  return Math.abs(turn(near.a, Math.PI)) < rad(9) ? level(out, near.a, 9) : out;
+}
+function tidyPoly(v) {
+  const n = v.length, e = edges(v), mean = e.reduce((t, x) => t + x.l, 0) / n;
+  const angle = (i) => Math.PI - Math.abs(turn(e[i].a - e[(i + n - 1) % n].a));
+  const even = e.every((x) => Math.abs(x.l - mean) < mean * 0.18), same = v.every((_, i) => Math.abs(angle(i) - Math.PI * (n - 2) / n) < rad(n === 3 ? 8 : 14));
+  const longest = e.reduce((p, q) => (q.l > p.l ? q : p));
+  const lift = () => { const f = e.filter((x) => Math.abs(turn(x.a, Math.PI / 2)) < rad(7)).sort((p, q) => q.l - p.l)[0]; return f ? level(v, f.a, 7) : v; };
+  if (n === 3) {
+    if (even && same) return ['triangle', regular(v)];
+    const i = v.findIndex((_, k) => Math.abs(angle(k) - Math.PI / 2) < rad(8));
+    if (i < 0) return ['triangle', lift()];
+    // 직각삼각형: 긴 변은 두고 다른 변을 직각으로
+    const p = v[i], nx = v[(i + 1) % 3], pv = v[(i + 2) % 3], [u, w] = dist(p, nx) > dist(p, pv) ? [nx, pv] : [pv, nx], d = dist(p, u);
+    const ux = (u[0] - p[0]) / d, uy = (u[1] - p[1]) / d, h = -(w[0] - p[0]) * uy + (w[1] - p[1]) * ux;
+    return ['triangle', level([p, u, [p[0] - uy * h, p[1] + ux * h]], Math.atan2(uy, ux))];
+  }
+  if (n > 4) return [n === 5 ? 'pentagon' : 'hexagon', even && same ? regular(v) : lift()];
+  let c = [0, 0]; for (const p of v) c = [c[0] + p[0] / 4, c[1] + p[1] / 4];
+  if (v.every((_, i) => Math.abs(angle(i) - Math.PI / 2) < rad(13))) {
+    let w = (e[0].l + e[2].l) / 2, h = (e[1].l + e[3].l) / 2; const sq = Math.abs(w - h) < Math.max(w, h) * 0.08; if (sq) w = h = (w + h) / 2;
+    const a0 = e[0].a, s = Math.sign(turn(e[1].a - a0)) || 1;
+    let a = a0 + e.reduce((t, x) => t + turn(x.a - a0, Math.PI / 2) * x.l, 0) / (mean * 4);
+    if (Math.abs(turn(a, Math.PI / 2)) < rad(8)) a = Math.round(a / (Math.PI / 2)) * Math.PI / 2;
+    const ux = Math.cos(a) * w / 2, uy = Math.sin(a) * w / 2, vx = -Math.sin(a) * s * h / 2, vy = Math.cos(a) * s * h / 2;
+    return [sq ? 'square' : 'rect', [[-1, -1], [1, -1], [1, 1], [-1, 1]].map(([i, j]) => [c[0] + i * ux + j * vx, c[1] + i * uy + j * vy])];
+  }
+  const par = (i) => Math.abs(turn(e[i].a - e[i + 2].a, Math.PI)), like = (i) => Math.abs(e[i].l - e[i + 2].l) < Math.max(e[i].l, e[i + 2].l) * 0.24;
+  if (par(0) < rad(14) && par(1) < rad(14) && like(0) && like(1)) {
+    // 마주 보는 꼭짓점을 가운데에 대해 대칭으로 → 평행사변형. 네 변이 비슷하면 마름모
+    let p = [(v[0][0] - v[2][0]) / 2, (v[0][1] - v[2][1]) / 2], q = [(v[1][0] - v[3][0]) / 2, (v[1][1] - v[3][1]) / 2];
+    const put = () => [[c[0] + p[0], c[1] + p[1]], [c[0] + q[0], c[1] + q[1]], [c[0] - p[0], c[1] - p[1]], [c[0] - q[0], c[1] - q[1]]];
+    if (Math.abs(e[0].l + e[2].l - e[1].l - e[3].l) < mean * 0.3) {
+      const t = Math.atan2(p[1], p[0]), m = Math.hypot(...q), s = Math.sign(p[0] * q[1] - p[1] * q[0]);
+      q = [-Math.sin(t) * m * s, Math.cos(t) * m * s];
+      const o = put(), f = edges(o).find((x) => Math.abs(turn(x.a, Math.PI / 2)) < rad(7)); return ['rhombus', level(o, f ? f.a : t)];
+    }
+    const o = put(), oe = edges(o); return ['parallelogram', level(o, (oe[0].l > oe[1].l ? oe[0] : oe[1]).a)];
+  }
+  const k = par(0) < par(1) ? 0 : 1;
+  if (par(k) < rad(9)) {
+    // 사다리꼴: 두 밑변을 똑같은 방향으로
+    const base = e[k].l > e[k + 2].l ? e[k].a : e[k + 2].a, o = v.slice();
+    for (const i of [k, k + 2]) {
+      const m = mid(v[i], v[(i + 1) % 4]), h = e[i].l / 2, t = Math.abs(turn(e[i].a - base)) < 1 ? base : base + Math.PI;
+      o[i] = [m[0] - h * Math.cos(t), m[1] - h * Math.sin(t)]; o[(i + 1) % 4] = [m[0] + h * Math.cos(t), m[1] + h * Math.sin(t)];
+    }
+    return ['trapezoid', level(o, base)];
+  }
+  return ['quad', lift()];
+}
+
+// 한 번에 그린 화살표인지: 곧은 몸통 끝에서 되돌아와 양쪽으로 짧게 꺾인 모양
+function fitArrow(pts, diag) {
+  const a = pts[0], most = Math.max(...pts.map((p) => dist(a, p)));
+  let far = pts.findIndex((p) => dist(a, p) > most * 0.96);   // 날개를 그리며 끝을 두 번 지나므로 처음 닿은 때를 봐요
+  while (far + 1 < pts.length && dist(a, pts[far + 1]) > dist(a, pts[far])) far++;
+  const tip = pts[far], L = dist(a, tip);
+  if (far < pts.length * 0.4 || far > pts.length - 5 || L < diag * 0.8) return null;
+  for (let i = 0; i <= far; i++) if (distSeg(pts[i][0], pts[i][1], a[0], a[1], tip[0], tip[1]) > L * 0.06) return null;
+  const ux = (tip[0] - a[0]) / L, uy = (tip[1] - a[1]) / L; let up = 0, down = 0, head = 0;
+  for (let i = far; i < pts.length; i++) {
+    const x = pts[i][0] - tip[0], y = pts[i][1] - tip[1], back = -(x * ux + y * uy), side = -x * uy + y * ux;
+    if (back > L * 0.5 || Math.abs(side) > L * 0.4) return null;
+    up = Math.max(up, side); down = Math.max(down, -side); head = Math.max(head, Math.hypot(x, y));
+  }
+  if (Math.min(up, down) < Math.max(3, L * 0.03) || Math.min(up, down) < Math.max(up, down) * 0.3) return null;
+  return { type: 'arrow', pts: arrowShape(a, tip, head), a, b: tip, head };
+}
+
+function openShape(pts, diag, path) {
+  const arrow = fitArrow(pts, diag); if (arrow) return arrow;
+  // 꺾은선(각), 원호, 포물선 중 실제 필기에 가장 가까운 것
   const cands = [];
-  const v = rdp(pts, diag * 0.07);
-  if (v.length <= 5) cands.push({ type: 'poly', err: polyErr(pts, v), make: () => densify(v) });
+  const v = rdp(pts.map((p, i) => [p[0], p[1], i]), diag * 0.06);
+  if (v.length >= 3 && v.length <= 6 && v.slice(1, -1).every((p, i) => sharp(pts, p[2], v[i], v[i + 2]) > 0.7) && v.slice(1).every((q, i) => straight(pts, v[i][2], q[2]))) cands.push({ type: 'poly', err: polyErr(pts, v), make: () => densify(v) });
   if (diag >= 30) {
     const arc = fitArc(pts, diag); if (arc) cands.push(arc);
     const par = fitParabola(pts, diag); if (par) cands.push(par);
   }
-  if (cands.length) {
-    cands.sort((p, q) => p.err - q.err);
-    // 꺾은선은 각 변이 곧을 때만 (물결처럼 휜 선은 아래에서 곡선으로 다듬음)
-    const best = cands.find((c) => (c.type === 'poly' ? c.err < Math.max(2.5, diag * 0.008) : c.err < diag * 0.045));
-    if (best) return { type: best.type, pts: best.make() };
-  }
+  cands.sort((p, q) => p.err - q.err);
+  // 꺾은선은 각 변이 곧을 때만 (물결처럼 휜 선은 아래에서 곡선으로 다듬음)
+  const best = cands.find((c) => (c.type === 'poly' ? c.err < Math.max(1.5, diag * 0.02) : c.err < diag * 0.045));
+  if (best) return { type: best.type, pts: best.make() };
   // 길게 그린 물결·S자 곡선은 떨림만 다듬어서 매끈하게
-  if (diag >= 60 && path < diag * 4) {
-    const c = smoothCurve(pts, diag);
-    if (c) return { type: 'curve', pts: c };
-  }
+  if (diag >= 60 && path < diag * 4) { const c = smoothCurve(pts, diag); if (c) return { type: 'curve', pts: c }; }
   return null;
+}
+
+// 멈춘 채 얼마나 기다려야 도형으로 바꿀지(ms). size는 화면에서 보이는 크기(대각선).
+// 글씨 크기는 오래 멈춰야 하고, 더 작으면 바꾸지 않아서 'ㅇ', 'ㅡ', '1' 같은 글자가 도형이 되지 않아요
+export function snapWait(type, size) {
+  const open = ['poly', 'arc', 'parabola', 'curve'].includes(type);
+  const [min, big] = open ? [90, 150] : type === 'line' ? [60, 110] : [50, 100];
+  return size < min ? Infinity : size < big ? 1000 : 500;
+}
+
+// 도형으로 바뀐 뒤 펜을 떼지 않고 from에서 to로 끌 때의 새 점들.
+// 직선·화살표는 끝이 펜을 따라오고, 닫힌 도형은 가운데를 두고, 열린 곡선은 시작점을 두고 크기와 방향이 바뀌어요
+export function dragShape(sh, from, to) {
+  if (sh.type === 'line' || sh.type === 'arrow') {
+    const e = [sh.b[0] + to[0] - from[0], sh.b[1] + to[1] - from[1]];
+    return sh.type === 'line' ? lineShape(sh.a, e) : arrowShape(sh.a, e, sh.head);
+  }
+  const b = bbox(sh.pts), P = sh.pts, open = dist(P[0], P[P.length - 1]) > Math.hypot(b.x1 - b.x0, b.y1 - b.y0) * 0.3;
+  const c = open ? P[0] : [(b.x0 + b.x1) / 2, (b.y0 + b.y1) / 2];
+  const r0 = Math.max(6, dist(c, from)), k = Math.min(20, Math.max(0.15, dist(c, to) / r0));
+  // 조금 비뚤게 끌면 방향은 그대로 두고, 90도 단위에 가까우면 딱 맞춤
+  let t = turn(Math.atan2(to[1] - c[1], to[0] - c[0]) - Math.atan2(from[1] - c[1], from[0] - c[0]));
+  if (sh.type === 'circle' || Math.abs(turn(t, Math.PI / 2)) < rad(7)) t = sh.type === 'circle' ? 0 : Math.round(t / (Math.PI / 2)) * Math.PI / 2;
+  const x = k * Math.cos(t), y = k * Math.sin(t);
+  return P.map((p) => [round2(c[0] + (p[0] - c[0]) * x - (p[1] - c[1]) * y), round2(c[1] + (p[0] - c[0]) * y + (p[1] - c[1]) * x), 0.5]);
 }
 
 function polyErr(pts, v) {
@@ -497,21 +686,21 @@ function polyErr(pts, v) {
   return e / pts.length;
 }
 
-// 3x3 연립방정식 (가우스 소거)
-function solve3(A, b) {
-  const M = A.map((r, i) => r.concat([b[i]]));
-  for (let c = 0; c < 3; c++) {
+// 연립방정식 (가우스 소거)
+function solve(A, b) {
+  const n = b.length, M = A.map((r, i) => r.concat([b[i]]));
+  for (let c = 0; c < n; c++) {
     let piv = c;
-    for (let r = c + 1; r < 3; r++) if (Math.abs(M[r][c]) > Math.abs(M[piv][c])) piv = r;
+    for (let r = c + 1; r < n; r++) if (Math.abs(M[r][c]) > Math.abs(M[piv][c])) piv = r;
     if (Math.abs(M[piv][c]) < 1e-12) return null;
     [M[c], M[piv]] = [M[piv], M[c]];
-    for (let r = 0; r < 3; r++) {
+    for (let r = 0; r < n; r++) {
       if (r === c) continue;
       const f = M[r][c] / M[c][c];
-      for (let k = c; k < 4; k++) M[r][k] -= f * M[c][k];
+      for (let k = c; k <= n; k++) M[r][k] -= f * M[c][k];
     }
   }
-  return [M[0][3] / M[0][0], M[1][3] / M[1][1], M[2][3] / M[2][2]];
+  return M.map((r, i) => r[n] / r[i]);
 }
 
 // 원호: 원 방정식 x²+y²+Dx+Ey+F=0 최소제곱 맞춤
@@ -524,7 +713,7 @@ export function fitArc(pts, diag) {
     const x = p[0] - mx, y = p[1] - my, z = -(x * x + y * y), row = [x, y, 1];
     for (let i = 0; i < 3; i++) { b[i] += row[i] * z; for (let j = 0; j < 3; j++) A[i][j] += row[i] * row[j]; }
   }
-  const sol = solve3(A, b); if (!sol) return null;
+  const sol = solve(A, b); if (!sol) return null;
   const cx = -sol[0] / 2, cy = -sol[1] / 2, r2 = cx * cx + cy * cy - sol[2];
   if (!(r2 > 0)) return null;
   const r = Math.sqrt(r2);
@@ -582,7 +771,7 @@ export function fitParabola(pts, diag) {
       const x = p[0] - ux, row = [x * x, x, 1];
       for (let i = 0; i < 3; i++) { b[i] += row[i] * p[1]; for (let j = 0; j < 3; j++) A[i][j] += row[i] * row[j]; }
     }
-    const k = solve3(A, b); if (!k) return;
+    const k = solve(A, b); if (!k) return;
     let err = 0, maxE = 0;
     for (const p of q) { const x = p[0] - ux, e = Math.abs(k[0] * x * x + k[1] * x + k[2] - p[1]); err += e; maxE = Math.max(maxE, e); }
     err /= n;
