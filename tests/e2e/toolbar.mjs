@@ -60,9 +60,13 @@ async function one([label, width, height, split, tablet]) {
     const next = await at('#nextPage');
     await d.mouse('mousePressed', bx, by - 60, pen()); await d.mouse('mouseMoved', bx + 40, by - 60, pen());
     const page0 = await d.run(() => window.__yj.S.active.currentIndex());
-    await d.run(([x, y]) => { const t = document.elementFromPoint(x, y).closest('button'); for (const k of ['pointerdown', 'pointerup']) t.dispatchEvent(new PointerEvent(k, { bubbles: true, pointerId: 77, pointerType: 'touch', clientX: x, clientY: y, width: 20 })); }, next);
+    // 쓰는 동안에는 막대가 비켜나서 손은 노트에 닿아요. 단추로 바로 오는 신호도 함께 봐요
+    const ink = () => d.run(() => ['t', 's'].reduce((n, nb) => n + window.__yj.S.doc.nb[nb].pages.reduce((m, p) => m + p.strokes.length, 0), 0)), ink0 = await ink();
+    await d.run(([x, y]) => { for (const t of [document.elementFromPoint(x, y), document.querySelector('#nextPage')]) for (const k of ['pointerdown', 'pointerup']) t.dispatchEvent(new PointerEvent(k, { bubbles: true, pointerId: 77, pointerType: 'touch', clientX: x, clientY: y, width: 20 })); }, next);
+    await d.touch('touchStart', [next]); await sleep(30); await d.touch('touchEnd', []); await sleep(60);   // 브라우저가 스스로 눌러 주는 것도
     await d.mouse('mouseReleased', bx + 40, by - 60, pen({ buttons: 0 }));
     add('쓰는 중 손바닥이 닿아도 쪽이 안 넘어감', await d.run(() => window.__yj.S.active.currentIndex()) === page0);
+    add('손바닥 자리에 필기가 안 생김', await ink() === ink0 + 1, `펜 획 ${await ink() - ink0}개`);
     await sleep(450);   // 펜을 막 뗀 뒤의 손은 손바닥으로 봐요
     if (await d.run(() => { const t = document.querySelector('#tools'); return t.scrollWidth > t.clientWidth + 60; })) {
       await d.run(() => { document.querySelector('#tools').scrollLeft = 0; }); const tool = await d.run(() => window.__yj.S.tool);

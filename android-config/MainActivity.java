@@ -16,6 +16,17 @@ public class MainActivity extends BridgeActivity {
         MotionEvent.BUTTON_STYLUS_PRIMARY | MotionEvent.BUTTON_STYLUS_SECONDARY | MotionEvent.BUTTON_SECONDARY;
     private boolean erasing = false;
 
+    /** 태블릿의 위 상태 줄과 아래 홈·뒤로 단추를 숨김. 쓰다가 눌리지 않게요. 화면 끝을 밀면 잠깐 나왔다가 다시 숨어요 */
+    @Override
+    public void onWindowFocusChanged(boolean hasFocus) {
+        super.onWindowFocusChanged(hasFocus);
+        if (!hasFocus) return;
+        androidx.core.view.WindowInsetsControllerCompat bars =
+            androidx.core.view.WindowCompat.getInsetsController(getWindow(), getWindow().getDecorView());
+        bars.setSystemBarsBehavior(androidx.core.view.WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE);
+        bars.hide(androidx.core.view.WindowInsetsCompat.Type.systemBars());
+    }
+
     @Override
     public boolean dispatchTouchEvent(MotionEvent ev) {
         int masked = ev.getActionMasked();

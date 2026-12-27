@@ -1,6 +1,6 @@
 {
   "appId": "io.github.yjnote.tutor",
-  "appName": "화상과외 노트",
+  "appName": "여백",
   "webDir": "app-www",
   "server": { "androidScheme": "https" },
   "android": { "allowMixedContent": false }

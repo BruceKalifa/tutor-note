@@ -5,13 +5,13 @@
 <meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no, viewport-fit=cover">
 <meta name="apple-mobile-web-app-capable" content="yes">
 <meta name="mobile-web-app-capable" content="yes">
-<meta name="theme-color" content="#eef6f8">
+<meta name="theme-color" content="#ffffff">
 <meta name="apple-mobile-web-app-status-bar-style" content="default">
-<meta name="apple-mobile-web-app-title" content="과외노트">
-<meta name="description" content="카메라로 얼굴을 보며 선생님과 학생이 같은 노트에 풀이하고 첨삭하는 화상과외 노트">
+<meta name="apple-mobile-web-app-title" content="여백">
+<meta name="description" content="카메라로 얼굴을 보며 선생님과 학생이 같은 노트에 풀이하고 첨삭하는 화상과외, 여백">
 <link rel="manifest" href="manifest.webmanifest">
 <link rel="apple-touch-icon" href="icons/icon-192.png">
-<title>화상과외 노트</title>
+<title>여백</title>
 <link rel="stylesheet" href="style.css">
 <link rel="icon" href="icons/icon.svg" type="image/svg+xml">
 <script src="config.js"></script>
@@ -23,12 +23,12 @@
 <section id="lobby">
   <div class="lobby-card">
     <div class="brand">
-      <svg viewBox="0 0 34 34" aria-hidden="true"><rect x="3" y="2" width="26" height="30" rx="4" fill="#fff" stroke="#24566e" stroke-width="1.6"/><path d="M8 10h16M8 15h16M8 20h10" stroke="#cfe0e8" stroke-width="1.4"/><path d="M9 25c3-1 5-7 8-7s2 5 7 2" stroke="#2f7fb5" stroke-width="2.2" fill="none" stroke-linecap="round"/><circle cx="27" cy="8" r="3" fill="#ff7a59"/></svg>
-      <h1>화상과외 노트<svg class="uline" viewBox="0 0 200 10" preserveAspectRatio="none" aria-hidden="true"><path d="M2 7c40-4 90-5 196-2" stroke="#9fd3f2" stroke-width="5" fill="none" stroke-linecap="round"/></svg></h1>
+      <h1><img src="icons/wordmark.svg" alt="여백"></h1>
+      <p class="sub">선생님과 학생이 한 노트에 같이 쓰는 화상과외</p>
     </div>
-    <p class="sub">카메라로 얼굴을 보면서, 선생님과 학생이 같은 노트에 실시간으로 풀이하고 첨삭해요.</p>
+    <div class="lobby-in">
     <p class="inapp" id="inapp" hidden></p>
-    <label class="field">이름<input id="nameIn" maxlength="20" placeholder="이름"></label>
+    <label class="field">이름<input id="nameIn" maxlength="20" placeholder="수업에서 보일 이름"></label>
     <div class="role-row">
       <button class="role" data-role="t"><b>선생님으로 시작</b><span>수업방을 열고 학생을 초대해요</span></button>
       <button class="role" data-role="s"><b>학생으로 참여</b><span>선생님께 받은 수업 코드로 들어가요</span></button>
@@ -42,6 +42,7 @@
       <button id="enterBtn" class="primary big">들어가기</button>
     </div>
     <p class="foot">영상과 필기는 두 기기 사이에 바로(P2P) 오가요. 수업 노트는 이 기기 브라우저에도 저장돼요.</p>
+    </div>
   </div>
 </section>
 
@@ -53,7 +54,9 @@
     <div class="top-right">
       <button id="bookBtn" class="icon-btn ghost" title="교재 펼치기">교재</button>
       <button id="splitBtn" class="icon-btn" title="두 노트 나란히 보기">나란히</button>
+      <button id="orderBtn" class="icon-btn ic wide-only" title="두 노트 자리 바꾸기" aria-label="두 노트 자리 바꾸기"><svg viewBox="0 0 24 24"><path d="M4 8h15M15 4l4 4-4 4M20 16H5M9 12l-4 4 4 4"/></svg></button>
       <button id="inviteBtn" class="icon-btn t-only" title="학생 초대">초대</button>
+      <button id="fullBtn" class="icon-btn ic" title="전체화면" aria-label="전체화면"><svg viewBox="0 0 24 24"><path d="M4 9V4h5M15 4h5v5M20 15v5h-5M9 20H4v-5"/></svg></button>
       <button id="menuBtn" class="icon-btn" title="메뉴">⋯</button>
     </div>
   </header>
@@ -80,6 +83,8 @@
       <button id="askBtn" class="chip" hidden title="선생님 노트 위에 질문을 써요">질문하기</button>
       <button id="askBadge" class="chip" hidden title="누르면 학생 질문 쓰기를 꺼요"></button>
     </div>
+    <div id="fullBox" hidden></div>
+    <button id="fullOut" class="tool" hidden title="전체화면 끝내기" aria-label="전체화면 끝내기"><svg viewBox="0 0 24 24"><path d="M9 4v5H4M20 9h-5V4M15 20v-5h5M4 15h5v5"/></svg></button>
   </nav>
 
   <main id="boards"></main>

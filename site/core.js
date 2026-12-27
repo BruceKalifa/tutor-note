@@ -925,7 +925,8 @@ export function parseRange(text, max) {
 //  view { nb, p, i(지금 쪽), a(화면 맨 위에 걸친 쪽), y(그 쪽에서 화면 맨 위 자리), x(화면 가운데의 가로 자리), r, id }
 export const ZOOM_MIN = 0.12, ZOOM_MAX = 8;
 const TOP = -14;   // 쪽을 넘겼을 때 쪽 위에 남기는 틈
-export function fitZoom(W) { const pad = W < 600 ? 8 : 28; return Math.max(ZOOM_MIN, Math.min(2, (W - pad * 2) / PAGE_W)); }
+// 여백은 폭에 따라 천천히 바뀌어요 (경계선을 끌 때 종이 크기가 한 번에 튀지 않게)
+export function fitZoom(W) { const pad = 8 + 20 * Math.min(1, Math.max(0, (W - 500) / 100)); return Math.max(ZOOM_MIN, Math.min(2, (W - pad * 2) / PAGE_W)); }
 export function camToView(cam, W, lay) {
   let k = lay.findIndex((l) => l.y + l.p.h > cam.y); if (k < 0) k = lay.length - 1;
   return { a: lay[k].p.id, y: round2(cam.y - lay[k].y), x: round2(cam.x + W / cam.z / 2), r: Math.round(cam.z / fitZoom(W) * 1e5) / 1e5 };

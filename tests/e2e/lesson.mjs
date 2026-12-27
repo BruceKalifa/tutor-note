@@ -16,7 +16,7 @@ const INIT = `(() => {
     const out = { active: y.S.active && y.S.active.nb, split: y.S.split, nb: {} };
     for (const b of y.S.boards) {
       if (!b.W || !b.lay) continue;
-      const pad = b.W < 600 ? 8 : 28, fit = Math.min(2, (b.W - pad * 2) / y.C.PAGE_W), i = b.currentIndex(), top = b.cam.y - b.lay[i].y;
+      const fit = y.C.fitZoom(b.W), i = b.currentIndex(), top = b.cam.y - b.lay[i].y;
       out.nb[b.nb] = { page: i, rel: b.cam.z / fit, z: b.cam.z, top, midY: top + b.H / b.cam.z / 2, cx: b.cam.x + b.W / b.cam.z / 2, W: b.W, H: b.H };
     }
     return out;

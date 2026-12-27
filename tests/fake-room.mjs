@@ -39,7 +39,7 @@ class MediaStream { constructor(t = []) { this.t = [...t]; } addTrack(x) { this.
 const fakeDB = (data) => ({ open() {
   const req = {}, db = { transaction(name) {
     const t = {}, box = (data[name] ||= {}), run = (f) => { const r = {}; setTimeout(() => { r.result = f(); t.oncomplete && t.oncomplete(); }, 1); return r; };
-    t.objectStore = () => ({ get: (k) => run(() => (box[k] === undefined ? undefined : structuredClone(box[k]))), put: (v, k) => { const c = structuredClone(v); return run(() => { box[k] = c; return k; }); }, delete: (k) => run(() => { delete box[k]; }) });
+    t.objectStore = () => ({ get: (k) => run(() => (box[k] === undefined ? undefined : structuredClone(box[k]))), getKey: (k) => run(() => (box[k] === undefined ? undefined : k)), put: (v, k) => { if (data.full) { setTimeout(() => t.onabort && t.onabort(), 1); return {}; } const c = structuredClone(v); return run(() => { box[k] = c; return k; }); }, delete: (k) => run(() => { delete box[k]; }) });
     return t;
   } };
   setTimeout(() => { req.result = db; req.onsuccess(); }, 1); return req;

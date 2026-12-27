@@ -2,7 +2,7 @@
   "name": "video-tutoring-note",
   "version": "1.0.0",
   "private": true,
-  "description": "화상과외 노트 — 웹(GitHub Pages)과 안드로이드 앱",
+  "description": "여백 (화상과외 노트) — 웹(GitHub Pages)과 안드로이드 앱",
   "type": "module",
   "scripts": {
     "test": "node --test --test-force-exit \"tests/*.test.mjs\"",

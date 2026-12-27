@@ -1,13 +1,12 @@
-/* global self, caches, Response */
+/* global self, caches, Response, Headers */
 // 홈 화면에 설치했을 때 빨리 열리고, 잠깐 인터넷이 끊겨도 앱 화면은 뜨게 해 주는 파일이에요.
 // 수업 자체(영상·필기 주고받기)는 인터넷이 있어야 해요.
-const VER = 'v4';
-const SHELL = 'shell-' + VER;
-const LIB = 'lib-' + VER;
+const SHELL = 'shell-v5';
+const LIB = 'lib-v4';   // 큰 라이브러리는 바뀌지 않아서 따로 세요
 const CORE = [
   './', 'index.html', 'style.css', 'app.js', 'core.js', 'config.js', 'manifest.webmanifest',
   'vendor/peerjs.min.js', 'vendor/perfect-freehand.js', 'vendor/qrcode.js',
-  'icons/icon.svg', 'icons/icon-192.png',
+  'icons/icon.svg', 'icons/wordmark.svg', 'icons/icon-192.png',
 ];
 
 self.addEventListener('install', (e) => {
@@ -40,9 +39,14 @@ self.addEventListener('fetch', (e) => {
     return;
   }
   // 앱 파일: 새 버전을 먼저 받고, 안 되면 저장해 둔 것으로
-  e.respondWith(fetch(req).then((res) => {
-    if (res.ok && res.type === 'basic') { const copy = res.clone(); caches.open(SHELL).then((c) => c.put(req, copy)); }
-    return res;
+  // (no-cache: 배포 서버가 10분 동안은 예전 파일을 써도 된다고 알려 줘서, 바뀌었는지 꼭 물어봐요)
+  // 주소의 ?room=… 은 떼고 저장해야 인터넷이 없을 때 가장 새 화면이 떠요
+  e.respondWith(fetch(req, req.mode === 'navigate' ? undefined : { cache: 'no-cache' }).then((res) => {
+    if (res.ok && res.type === 'basic') { const copy = res.clone(); caches.open(SHELL).then((c) => c.put(url.origin + path, copy)); }
+    if (req.mode === 'navigate' || !res.ok) return res;
+    // 탭이 기억해 둔 예전 파일을 10분 동안 그냥 쓰지 않고 다음에도 여기로 물어보게
+    const headers = new Headers(res.headers); headers.set('cache-control', 'no-cache');
+    return new Response(res.body, { status: res.status, statusText: res.statusText, headers });
   }).catch(async () => {
     const hit = await caches.match(req, { ignoreSearch: true });
     if (hit) return hit;
