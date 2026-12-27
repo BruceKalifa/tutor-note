@@ -108,9 +108,9 @@ test('쓰는 중에는 화면이 안 움직이고, 펜을 떼면 따라가요', 
   assert.equal(t.S.doc.nb.s.pages[0].strokes.length, 1);
   await sleep(450); assert.equal(same(all, 's').n, 3);
   // 쉬지 않고 이어 쓰면 1.5초 뒤 펜을 뗄 때 옮겨 가요
-  t.board('s').goPage(1); let moved = -1;
-  for (let k = 0; k < 14 && moved < 0; k++) { pen(b, 'pointerdown', 100, 100); await sleep(100); assert.equal(b.currentIndex(), 3); pen(b, 'pointerup', 100, 100); await sleep(50); if (b.currentIndex() !== 3) moved = k; }
-  assert.ok(moved >= 8, '옮긴 때 ' + moved); done();
+  t.board('s').goPage(1); let moved = -1; const t0 = performance.now();
+  for (let k = 0; k < 14 && moved < 0; k++) { pen(b, 'pointerdown', 100, 100); await sleep(100); assert.equal(b.currentIndex(), 3); pen(b, 'pointerup', 100, 100); await sleep(50); if (b.currentIndex() !== 3) moved = performance.now() - t0; }
+  assert.ok(moved >= 1250, '옮긴 때 ' + moved);   // 횟수로 세면 바쁜 PC에서 어긋나서 실제 시간으로 재요 done();
 });
 
 test('화면이 낮은 기기는 상대가 아래쪽에 쓰면 보일 만큼만 따라 내려가요 (다른 기기는 안 움직여요)', async () => {

@@ -40,7 +40,7 @@ export async function launch(outDir) {
 }
 
 // 기기 하나 = 저장 공간이 따로인 브라우저 창 하나
-export async function openDevice(chrome, { name, width, height, tablet, initScript }) {
+export async function openDevice(chrome, { name, width, height, tablet, initScript, dpr = 1 }) {
   const { browserContextId } = await chrome.cmd('Target.createBrowserContext');
   const { targetId } = await chrome.cmd('Target.createTarget', { url: 'about:blank', browserContextId, newWindow: true, width, height });
   const { sessionId } = await chrome.cmd('Target.attachToTarget', { targetId, flatten: true });
@@ -53,7 +53,7 @@ export async function openDevice(chrome, { name, width, height, tablet, initScri
     if (m.method === 'Page.javascriptDialogOpening') cmd('Page.handleJavaScriptDialog', { accept: true }).catch(() => {});
   });
   await cmd('Page.enable'); await cmd('Runtime.enable');
-  await cmd('Emulation.setDeviceMetricsOverride', { width, height, deviceScaleFactor: 1, mobile: false, screenWidth: width, screenHeight: height });
+  await cmd('Emulation.setDeviceMetricsOverride', { width, height, deviceScaleFactor: dpr, mobile: false, screenWidth: width, screenHeight: height });
   await cmd('Emulation.setFocusEmulationEnabled', { enabled: true });
   if (tablet) {
     const { userAgent } = await chrome.cmd('Browser.getVersion');
@@ -73,7 +73,7 @@ export async function openDevice(chrome, { name, width, height, tablet, initScri
     },
     async until(fn, ms, what, ...args) { const end = Date.now() + ms; for (;;) { const v = await d.run(fn, ...args); if (v) return v; if (Date.now() > end) throw new Error(`${name}: 기다렸지만 안 됐어요 (${what})`); await sleep(60); } },
     mouse(type, x, y, o = {}) { return cmd('Input.dispatchMouseEvent', { type, x, y, button: 'none', pointerType: 'mouse', ...o }); },
-    touch(type, pts) { return cmd('Input.dispatchTouchEvent', { type, touchPoints: pts.map((p, i) => ({ x: p[0], y: p[1], id: i + 1, radiusX: p[2] || 8, radiusY: p[2] || 8, force: 1 })) }); },
+    touch(type, pts, o = {}) { return cmd('Input.dispatchTouchEvent', { ...o, type, touchPoints: pts.map((p, i) => ({ x: p[0], y: p[1], id: i + 1, radiusX: p[2] || 8, radiusY: p[2] || 8, force: 1 })) }); },
     async key(key, code, vk) { await cmd('Input.dispatchKeyEvent', { type: 'rawKeyDown', key, code, windowsVirtualKeyCode: vk }); await cmd('Input.dispatchKeyEvent', { type: 'keyUp', key, code, windowsVirtualKeyCode: vk }); },
     // 단추 누르기: PC는 마우스, 태블릿은 손가락. 다른 것에 가려져 있으면 오류
     async tap(sel) {

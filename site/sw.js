@@ -1,10 +1,10 @@
 /* global self, caches, Response, Headers */
 // 홈 화면에 설치했을 때 빨리 열리고, 잠깐 인터넷이 끊겨도 앱 화면은 뜨게 해 주는 파일이에요.
 // 수업 자체(영상·필기 주고받기)는 인터넷이 있어야 해요.
-const SHELL = 'shell-v5';
+const SHELL = 'shell-v6';
 const LIB = 'lib-v4';   // 큰 라이브러리는 바뀌지 않아서 따로 세요
 const CORE = [
-  './', 'index.html', 'style.css', 'app.js', 'core.js', 'config.js', 'manifest.webmanifest',
+  './', 'index.html', 'style.css', 'app.js', 'core.js', 'pdfcut.js', 'config.js', 'manifest.webmanifest',
   'vendor/peerjs.min.js', 'vendor/perfect-freehand.js', 'vendor/qrcode.js',
   'icons/icon.svg', 'icons/wordmark.svg', 'icons/icon-192.png',
 ];

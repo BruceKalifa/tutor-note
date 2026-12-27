@@ -204,10 +204,11 @@ function pdfOpts(src) {
   }, src);
 }
 const pdfCache = new Map(); // 교재 파일 → 열린 PDF
-function matDoc(file) {
+function matDoc(file) { return openPdf(file, async () => ({ url: matUrl(file) })); }
+function openPdf(file, from) {
   let p = pdfCache.get(file);
   if (p) { pdfCache.delete(file); pdfCache.set(file, p); return p; }
-  p = getPdfjs().then((lib) => lib.getDocument(pdfOpts({ url: matUrl(file) })).promise);
+  p = Promise.all([getPdfjs(), from()]).then(([lib, src]) => lib.getDocument(pdfOpts(src)).promise);
   p.catch(() => { if (pdfCache.get(file) === p) pdfCache.delete(file); });
   pdfCache.set(file, p);
   while (pdfCache.size > 3) {
@@ -248,25 +249,134 @@ function renderMatPage(id) {
 // 교재 쪽은 먼저 가벼운 그림으로 보여 주고, 확대가 멈추면 보이는 부분만 원본 PDF에서 그 배율로 다시 그려 덮어요.
 // 아이패드·안드로이드 메모리 한도 때문에 한 장 크기와 개수를 제한하고, 안 보이면 바로 비워요.
 const hires = new Map(); // 'nb:쪽id' → { cv, id, x0, y0, x1, y1, ppu }
-const HIRES_MAX = /iPad|iPhone|Android|Macintosh.*Mobile/i.test(navigator.userAgent) || (navigator.maxTouchPoints > 1 && /Macintosh/i.test(navigator.userAgent)) ? 4e6 : 8e6;
+const HIRES_MAX = /iPad|iPhone|Android|Macintosh.*Mobile/i.test(navigator.userAgent) || (navigator.maxTouchPoints > 1 && /Macintosh/i.test(navigator.userAgent)) ? 9e6 : 14e6;
 function freeHires(k) { const e = hires.get(k); if (!e) return; hires.delete(k); e.cv.width = e.cv.height = 0; }
-function renderMatRegion(job) {
+// 이 쪽을 다시 그릴 원본. max는 원본이 가진 선명함의 한계 (쪽 좌표 1에 점 몇 개)
+function sharpSrc(pg) {
+  if (!pg.img) return null;
+  if (pg.img.startsWith(MAT)) return { mat: 1, max: Infinity };
+  const o = pg.src; if (!o || !Orig.ok(o.id)) return null;
+  return o.n > 0 ? { o: o.id, n: o.n, max: Infinity } : o.w > 0 ? { o: o.id, max: o.w / C.PAGE_W } : null;
+}
+const bigImgs = new Map(); // 올린 사진 원본. 큰 그림이라 두 장까지만 열어 둬요
+async function bigImg(id) {
+  let e = bigImgs.get(id);
+  if (!e) {
+    const blob = await Orig.load(id); if (!blob) return null;
+    const url = URL.createObjectURL(blob), img = new Image();
+    e = { url, p: new Promise((res, rej) => { img.onload = () => res(img); img.onerror = () => rej(new Error('원본 사진을 열지 못했어요')); img.src = url; }) };
+    e.p.catch(() => { if (bigImgs.get(id) === e) bigImgs.delete(id); });
+    bigImgs.set(id, e);
+    while (bigImgs.size > 2) { const [k, v] = bigImgs.entries().next().value; bigImgs.delete(k); URL.revokeObjectURL(v.url); }
+  }
+  return e.p;
+}
+const freshPages = []; // 최근에 다시 그린 PDF 쪽. 스캔한 교재는 쪽마다 큰 그림이 남아서 세 쪽만 남겨 둬요
+function renderRegion(job) {
   return queued(async () => {
-    const { file, page } = parseMatId(job.id);
-    const doc = await matDoc(file);
-    const pg = await doc.getPage(page);
-    const v0 = pg.getViewport({ scale: 1 });
-    const sc = job.s * C.PAGE_W / v0.width;
-    const vp = pg.getViewport({ scale: sc, offsetX: -job.x0 * job.s, offsetY: -job.y0 * job.s });
-    const cv = document.createElement('canvas');
-    cv.width = Math.max(1, Math.round((job.x1 - job.x0) * job.s)); cv.height = Math.max(1, Math.round((job.y1 - job.y0) * job.s));
-    const c = cv.getContext('2d');
-    if (!c) return null;
-    c.fillStyle = '#fff'; c.fillRect(0, 0, cv.width, cv.height);
-    await pg.render({ canvasContext: c, viewport: vp }).promise;
+    if (job.dead) return null;   // 기다리는 사이 화면이 다른 데로 갔어요
+    const cv = document.createElement('canvas'), w = Math.max(1, Math.round((job.x1 - job.x0) * job.s)), h = Math.max(1, Math.round((job.y1 - job.y0) * job.s));
+    const open = () => { cv.width = w; cv.height = h; const c = cv.getContext('2d'); if (c) { c.fillStyle = '#fff'; c.fillRect(0, 0, w, h); } return c; };
+    if (job.src.o && !job.src.n) {
+      const img = await bigImg(job.src.o), c = img && open(); if (!c) return null;
+      const k = img.naturalWidth / C.PAGE_W, ky = img.naturalHeight / job.h;
+      c.imageSmoothingQuality = 'high'; c.drawImage(img, job.x0 * k, job.y0 * ky, (job.x1 - job.x0) * k, (job.y1 - job.y0) * ky, 0, 0, w, h);
+      return cv;
+    }
+    const m = job.src.mat ? parseMatId(job.id) : null, doc = m ? await matDoc(m.file) : await Orig.pdf(job.src.o);
+    if (!doc || job.dead) return null;
+    const pg = await doc.getPage(m ? m.page : job.src.n), v0 = pg.getViewport({ scale: 1 });
+    const vp = pg.getViewport({ scale: job.s * C.PAGE_W / v0.width, offsetX: -job.x0 * job.s, offsetY: -job.y0 * job.s });
+    const c = open(); if (!c) return null;
+    const t = job.task = pg.render({ canvasContext: c, viewport: vp });
+    const o = freshPages.indexOf(pg); if (o >= 0) freshPages.splice(o, 1); freshPages.push(pg);
+    if (freshPages.length > 3) { try { freshPages.shift().cleanup(); } catch {} }
+    try { await t.promise; } catch (e) { cv.width = cv.height = 0; if (job.dead) return null; throw e; }
     return cv;
   });
 }
+
+// ---------- 올린 PDF·사진의 원본 ----------
+// 쪽에는 가벼운 그림(img)과 함께 원본의 이름(src)을 적어 둬요. 원본은 기기마다 따로 저장하고, 없으면 상대 기기에서
+// 받아 와요. 필기가 늦어지지 않게 다른 보낼 것이 없을 때만 조금씩 보내요. 원본이 없으면 가벼운 그림으로 보여요.
+const O_SZ = 11250, O_MAX = 64e6, O_TYPES = ['application/pdf', 'image/jpeg'];
+const b64 = (u) => { let t = ''; for (let i = 0; i < u.length; i += 8190) t += String.fromCharCode.apply(null, u.subarray(i, i + 8190)); return btoa(t); };
+const unb64 = (t) => { const x = atob(t), u = new Uint8Array(x.length); for (let i = 0; i < x.length; i++) u[i] = x.charCodeAt(i); return u; };
+const Orig = {
+  mem: new Map(), queue: [], cur: null, rest: new Map(), opening: new Map(), asked: new Map(), timer: 0,
+  ok: (id) => typeof id === 'string' && /^o[a-z0-9]{8,40}$/.test(id),
+  add(blob) { const id = 'o' + C.uid(14); this.put(id, blob); return id; },
+  put(id, blob) { this.mem.set(id, blob); this.rest.delete(id); DB.put('assets', id, blob);
+    // 없을 때 물어봤던 기기에 이제 있다고 알려 줘요
+    const who = this.asked.get(id); this.asked.delete(id); if (who) for (const c of who) if (c.open) Net.toOne(c, { t: 'orig', id, have: 1 });
+  },
+  load(id) {
+    if (this.mem.has(id)) return Promise.resolve(this.mem.get(id));
+    if (!this.opening.has(id)) this.opening.set(id, DB.get('assets', id).then((d) => {
+      if (typeof d === 'string') d = this.parse(d);
+      if (d && d.size) { this.mem.set(id, d); return d; }
+      return this.mem.get(id) || null;
+    }).catch(() => null).finally(() => this.opening.delete(id)));
+    return this.opening.get(id);
+  },
+  pdf(id) { return this.load(id).then((b) => (b ? openPdf(id, async () => ({ data: await b.arrayBuffer() })) : null)); },
+  parse(d) { const m = /^data:([^;,]+);base64,/.exec(d); return m && O_TYPES.includes(m[1]) ? new Blob([unb64(d.slice(m[0].length))], { type: m[1] }) : null; },
+  async dataUrl(id) { const b = await this.load(id); return b ? `data:${b.type};base64,` + b64(new Uint8Array(await b.arrayBuffer())) : null; },
+  // 화면에 보이는 쪽(now)의 것을 먼저 받아요
+  async need(id, now) {
+    if (this.cur && this.cur.id === id) return;
+    if (await this.load(id)) { if (now) sharpAll(); return; }
+    if (this.cur && this.cur.id === id) return;
+    const i = this.queue.indexOf(id); if (i >= 0) { if (!now) return; this.queue.splice(i, 1); }
+    if (now) this.queue.unshift(id); else this.queue.push(id);
+    this.next();
+  },
+  sources() { return S.role === 't' ? [...Net.ready(), ...Net.viewers].filter((c) => c.open && !c._wait) : S.connected && Net.conn && Net.conn.open ? [Net.conn] : []; },
+  next() {
+    if (this.cur) return;
+    const now = Date.now(), i = this.sources().length ? this.queue.findIndex((id) => !((this.rest.get(id) || {}).at > now)) : -1;
+    if (i >= 0) { this.cur = { id: this.queue.splice(i, 1)[0], parts: [], got: 0, k: 0, at: now }; this.ask(); }
+    if (!this.timer && (this.cur || this.queue.length)) this.timer = setInterval(() => this.tick(), 3000);
+  },
+  ask() {
+    const c = this.cur, list = this.sources();
+    if (c.k >= Math.max(1, list.length) || !list.length) {   // 아무도 없어요. 한참 뒤에 다시 물어봐요
+      const n = ((this.rest.get(c.id) || {}).n || 0) + 1;
+      this.rest.set(c.id, { n, at: Date.now() + Math.min(300, 10 * 2 ** n) * 1000 }); this.queue.push(c.id); this.cur = null; return this.next();
+    }
+    c.at = Date.now(); c.from = list[c.k++];
+    Net.toOne(c.from, { t: 'need', id: c.id, i: c.got });
+  },
+  tick() {
+    if (this.cur && Date.now() - this.cur.at > 12000) this.ask();
+    else if (!this.cur) this.next();
+    if (!this.cur && !this.queue.length) { clearInterval(this.timer); this.timer = 0; }
+  },
+  // 새로 이어졌으면 쉬던 것도 바로 다시 물어봐요
+  again() { this.rest.clear(); if (this.cur && !this.sources().includes(this.cur.from)) { this.queue.unshift(this.cur.id); this.cur = null; } this.next(); },
+  take(m) {
+    if (m.have) { this.rest.delete(m.id); return this.next(); }
+    const c = this.cur; if (!c || m.id !== c.id) return;
+    if (m.none) return this.ask();
+    if (m.i !== c.got || !(m.n > 0 && m.n * O_SZ <= O_MAX + O_SZ) || !O_TYPES.includes(m.k) || typeof m.d !== 'string' || m.d.length > O_SZ * 1.4) return;
+    c.parts.push(unb64(m.d)); c.got++; c.at = Date.now(); c.k = 0;
+    if (c.got < m.n) return;
+    this.cur = null; this.put(c.id, new Blob(c.parts, { type: m.k })); sharpAll(); this.next();
+  },
+  async serve(c, id, i) {
+    const b = c && await this.load(id); if (!c || !c.open) return;
+    if (!b) { if (!this.asked.has(id)) this.asked.set(id, new Set()); this.asked.get(id).add(c); return Net.toOne(c, { t: 'orig', id, none: 1 }); }
+    const q = c._o || (c._o = []); if (q.some((e) => e.id === id)) return;
+    const u = new Uint8Array(await b.arrayBuffer()), n = Math.ceil(u.length / O_SZ);
+    if (q.some((e) => e.id === id)) return;
+    q.push({ id, k: b.type, u, n, i: Math.max(0, Math.min(n - 1, i | 0)) }); if (S.role === 't') Net.pumpV(c); else Net.pump();
+  },
+};
+const sharpAll = () => { for (const b of S.boards) b.scheduleHires(); };
+const usedOrigs = () => [...new Set(['t', 's'].flatMap((nb) => S.doc.nb[nb].pages.map((p) => p.src && p.src.id)).filter((id) => Orig.ok(id)))];
+let origT = 0;
+function fetchOrigs() { clearTimeout(origT); origT = setTimeout(async () => { for (const id of usedOrigs()) await Orig.need(id); }, 4000); }
+
 // 저장된 그림 → 교재에서 직접 그리기 → 상대에게 부탁하기 순서로 찾음
 const inflight = new Set();
 async function loadAsset(id) {
@@ -299,6 +409,7 @@ function fetchImages() {
       Net.send({ t: 'need', id }, true); await new Promise((r) => setTimeout(r, 250));
     }
   }, 2000);
+  Orig.again(); fetchOrigs();
 }
 async function loadMaterials(force) {
   if (S.mats && !force) return S.mats;
@@ -571,7 +682,7 @@ function hardPop(anchor) {
       let b = S.boards.find((x) => x.nb === m.nb);
       if (!b) { S.showNb = m.nb; buildBoards(); b = S.boards.find((x) => x.nb === m.nb); }
       const l = b && b.layOf(m.p); if (!l) return;
-      S.active = b; b.cam.y = l.y + m.y - b.H / b.cam.z / 3; b.camChanged(); renderTabs();
+      S.active = b; b.cam.y = l.y + m.y - b.H / b.cam.z / 3; b.camChanged(true, true); renderTabs();
     };
   });
 }
@@ -638,7 +749,11 @@ class Board {
     this.ctx = this.cv.getContext('2d', { desynchronized: true }) || this.cv.getContext('2d');
     this.base = document.createElement('canvas'); this.bctx = this.base.getContext('2d');
     this.cam = { x: 0, y: 0, z: 1 }; this.fitted = false;
+    // cam은 가야 할 자리(모든 기기가 맞추는 값), vis는 지금 화면에 그리는 자리. 넘기거나 따라갈 때 vis가 cam으로 미끄러져 가요
+    this.vis = { ...this.cam }; this.easing = 0; this.fling = null; this.stepAt = 0;
+    this.painted = null; this.snap = null; this.cost = 0;
     this.dirtyBase = true; this.dirty = true;
+    this.jobs = new Map(); // 선명하게 다시 그리는 중인 쪽
     this.areas = [];      // 다시 그릴 자리(쪽 좌표)
     this.shown = null;    // 지난번 위 그림판에 그린 자리(화면 점). null이면 전체
     this.active = null; this.erase = null; this.lasso = null; this.sel = null; this.drag = null;
@@ -654,7 +769,7 @@ class Board {
   // 화면 나누기가 바뀌면 폭에 다시 맞추되, 보던 자리와 확대는 그대로
   // 쓰는 중에는 움직이지 않아요 (폭이 바뀌었으면 resize가 미뤄 뒀다가 펜을 떼면 맞춰요)
   refit() { if (!busyBoards()) this.fitted = false; this.resize(); }
-  destroy() { if (canEdit(this.nb)) { this.commitActive(); this.endErase(); } this.ro.disconnect(); this.el.remove(); clearTimeout(this.hiresT); this.hiresGen = (this.hiresGen || 0) + 1; for (const k of [...hires.keys()]) if (k.startsWith(this.nb + ':')) freeHires(k); }
+  destroy() { if (canEdit(this.nb)) { this.commitActive(); this.endErase(); } this.ro.disconnect(); this.el.remove(); clearTimeout(this.hiresT); this.dropJobs(); this.freeSnap(); for (const k of [...hires.keys()]) if (k.startsWith(this.nb + ':')) freeHires(k); }
   layout() {
     let y = 0;
     this.lay = this.pages.map((p) => { const r = { p, y }; y += p.h + C.PAGE_GAP; return r; });
@@ -681,13 +796,13 @@ class Board {
   // 함께 보는 자리로 옮김. 그 쪽이 아직 없으면 false
   showView(v) {
     const cam = C.viewToCam(v, this.W, this.lay); if (!cam) return false;
-    this.cam = cam; this.pin = v.p; this.camChanged(false); return true;
+    this.cam = cam; this.pin = v.p; this.camChanged(false, this.fitted && !!this.painted); return true;
   }
   resize() {
     const r = this.el.getBoundingClientRect(), W0 = this.W;
     // 크기가 그대로면 할 일이 없어요 (캔버스는 크기를 다시 넣기만 해도 지워져서 깜빡여요)
     if (this.fitted && r.width === W0 && r.height === this.H && this.pxr === window.devicePixelRatio) return;
-    this.pxr = window.devicePixelRatio;
+    this.pxr = window.devicePixelRatio; this.easing = 0; this.fling = null; this.painted = null;
     const seen = Sync.views[this.nb] || (W0 && this.lay.length ? this.view() : null);
     this.W = r.width; this.H = r.height;
     // 고해상도 화면은 3배까지 (캔버스가 너무 커지면 메모리 한도 안으로 줄임)
@@ -695,48 +810,116 @@ class Board {
     const area = Math.max(1, this.W * this.H);
     if (area * dpr * dpr > 9e6) dpr = Math.max(1, Math.sqrt(9e6 / area));
     this.dpr = dpr;
-    for (const c of [this.cv, this.base]) { c.width = Math.round(this.W * this.dpr); c.height = Math.round(this.H * this.dpr); }
+    // 그림판의 점과 화면의 점이 하나씩 맞게 (폭에 맞춰 늘리면 글씨가 조금 흐려져요)
+    for (const c of [this.cv, this.base]) { c.width = Math.ceil(this.W * this.dpr - 0.01); c.height = Math.ceil(this.H * this.dpr - 0.01); c.style.width = c.width / this.dpr + 'px'; c.style.height = c.height / this.dpr + 'px'; }
     if (this.W > 0 && (!this.fitted || Math.abs(this.W - W0) > 0.5)) {
       if (this.fitted && busyBoards()) Sync.hold(this.nb);
       else { this.fit(); this.fitted = true; if (seen && !this.showView(seen)) Sync.hold(this.nb); }
     }
     this.dirtyBase = true; this.scheduleHires();
   }
-  scheduleHires() { clearTimeout(this.hiresT); this.hiresT = setTimeout(() => this.updateHires(), 280); }
+  scheduleHires() { clearTimeout(this.hiresT); this.hiresT = setTimeout(() => this.updateHires(), 140); }
+  dropJobs(keep) { for (const [k, j] of this.jobs) if (!keep || !keep.has(k)) { this.jobs.delete(k); j.dead = true; try { j.task && j.task.cancel(); } catch {} } }
   updateHires() {
     if (!this.W || !this.lay) return;
-    const z = this.cam.z, ppu = z * this.dpr, gen = (this.hiresGen = (this.hiresGen || 0) + 1);
+    const z = this.cam.z, ppu = z * this.dpr;
     const top = this.cam.y, bot = this.cam.y + this.H / z, left = this.cam.x, right = this.cam.x + this.W / z;
-    const want = new Set(), jobs = [];
+    const want = new Set();
+    const good = (e, x0, y0, x1, y1, sc) => e.x0 <= x0 + 1 && e.y0 <= y0 + 1 && e.x1 >= x1 - 1 && e.y1 >= y1 - 1 && Math.abs(e.s / sc - 1) < 0.004;
     for (const l of this.lay) {
       const id = l.p.img;
-      if (!id || !id.startsWith(MAT) || l.y + l.p.h < top || l.y > bot) continue;
+      if (!id || l.y + l.p.h < top || l.y > bot) continue;
+      const src = sharpSrc(l.p); if (!src) continue;
+      if (src.o && !Orig.mem.has(src.o)) { Orig.need(src.o, true); continue; }
       const base = S.imgs[id]; if (!base || !base.naturalWidth) continue;
       const basePpu = base.naturalWidth / l.p.w;
-      if (ppu <= basePpu * 1.15) continue;
-      let x0 = Math.max(0, left), x1 = Math.min(l.p.w, right), y0 = Math.max(0, top - l.y), y1 = Math.min(l.p.h, bot - l.y);
-      if (x1 <= x0 || y1 <= y0) continue;
-      const mx = (x1 - x0) * 0.1, my = (y1 - y0) * 0.1;
-      x0 = Math.max(0, x0 - mx); x1 = Math.min(l.p.w, x1 + mx); y0 = Math.max(0, y0 - my); y1 = Math.min(l.p.h, y1 + my);
-      let sc = ppu;
-      const a = (x1 - x0) * (y1 - y0);
-      if (a * sc * sc > HIRES_MAX) sc = Math.sqrt(HIRES_MAX / a);
-      if (sc <= basePpu * 1.15) continue;
+      let sc = Math.min(ppu, src.max);
+      // PDF는 가벼운 그림과 비슷한 크기로 볼 때도 다시 그리는 쪽이 글씨가 또렷해요. 사진은 원본이 더 클 때만
+      if (sc <= basePpu * (src.max === Infinity ? 0.8 : 1.05)) continue;
+      const vx0 = Math.max(0, left), vx1 = Math.min(l.p.w, right), vy0 = Math.max(0, top - l.y), vy1 = Math.min(l.p.h, bot - l.y);
+      if (vx1 <= vx0 || vy1 <= vy0) continue;
       const k = this.nb + ':' + l.p.id; want.add(k);
-      const e = hires.get(k);
-      if (e && e.id === id && e.x0 <= x0 + 1 && e.y0 <= y0 + 1 && e.x1 >= x1 - 1 && e.y1 >= y1 - 1 && e.ppu >= sc * 0.9 && e.ppu <= sc * 1.6) continue;
-      jobs.push({ k, id, x0, y0, x1, y1, s: sc });
-    }
-    for (const k of [...hires.keys()]) if (k.startsWith(this.nb + ':') && !want.has(k)) { freeHires(k); this.dirtyBase = true; }
-    for (const j of jobs) {
-      renderMatRegion(j).then((cv) => {
+      const e = hires.get(k), j = this.jobs.get(k);
+      if (e && e.id === id && good(e, vx0, vy0, vx1, vy1, sc)) { this.dropJobs(new Set([...this.jobs.keys()].filter((x) => x !== k))); continue; }
+      if (j && j.id === id && good(j, vx0, vy0, vx1, vy1, sc)) continue;
+      // 조금 밀어도 흐린 데가 안 나오게 둘레를 넉넉히. 기기 한도를 넘으면 둘레부터 줄여요
+      const a = (vx1 - vx0) * (vy1 - vy0), cap = HIRES_MAX;
+      if (a * sc * sc > cap) sc = Math.sqrt(cap / a);
+      const m = Math.max(0, Math.min(0.2, (Math.sqrt(cap / (a * sc * sc)) - 1) / 2)), mx = (vx1 - vx0) * m, my = (vy1 - vy0) * m;
+      const cut = (v, up, hi) => Math.min(hi, (up ? Math.ceil(v * sc - 1e-6) : Math.floor(v * sc + 1e-6)) / sc);
+      const job = { k, id, src, s: sc, h: l.p.h, x0: cut(Math.max(0, vx0 - mx), 0, l.p.w), y0: cut(Math.max(0, vy0 - my), 0, l.p.h), x1: cut(Math.min(l.p.w, vx1 + mx), 1, Math.ceil(l.p.w * sc) / sc), y1: cut(Math.min(l.p.h, vy1 + my), 1, Math.ceil(l.p.h * sc) / sc) };
+      this.dropJobs(new Set([...this.jobs.keys()].filter((x) => x !== k))); this.jobs.set(k, job);
+      renderRegion(job).then((cv) => {
         if (!cv) return;
-        if (gen !== this.hiresGen || !this.lay) { cv.width = cv.height = 0; return; }
-        freeHires(j.k);
-        hires.set(j.k, { cv, id: j.id, x0: j.x0, y0: j.y0, x1: j.x1, y1: j.y1, ppu: j.s });
+        if (job.dead || this.jobs.get(k) !== job) { cv.width = cv.height = 0; return; }
+        freeHires(k); hires.set(k, { cv, id, x0: job.x0, y0: job.y0, x1: job.x1, y1: job.y1, s: sc });
         this.dirtyBase = true;
-      }).catch((err) => console.warn('선명하게 다시 그리기', err));
+      }).catch((err) => console.warn('선명하게 다시 그리기', err)).finally(() => { if (this.jobs.get(k) === job) this.jobs.delete(k); });
     }
+    this.dropJobs(want);
+    for (const k of [...hires.keys()]) if (k.startsWith(this.nb + ':') && !want.has(k)) { freeHires(k); this.dirtyBase = true; }
+  }
+  // 쪽 l이 그려지는 자리 (화면 점 단위). 점에 딱 맞춰야 다시 그린 교재가 번지지 않아요
+  // (판 전체의 밀린 만큼과 쪽의 자리를 따로 맞춰서, 화면을 밀면 모든 쪽이 똑같은 점 수만큼 움직여요)
+  org(l) { const k = this.vis.z * this.dpr; return [k, Math.round(-this.vis.x * k), Math.round(-this.vis.y * k) + Math.round(l.y * k)]; }
+  // 화면을 한 칸 움직임 (그리기 순환에서 한 번씩)
+  step(now) {
+    const dt = Math.min(50, Math.max(1, now - this.stepAt)); this.stepAt = now;
+    const f = this.fling;
+    if (f) {
+      if (this.pan || this.gesture || writing(this)) this.fling = null;
+      else {
+        const x = this.cam.x, y = this.cam.y; this.cam.x -= f.x * dt / this.cam.z; this.cam.y -= f.y * dt / this.cam.z;
+        const slow = Math.exp(-dt / 325); f.x *= slow; f.y *= slow;
+        this.camChanged(); this.fling = f;
+        if (Math.hypot(f.x, f.y) < 0.03 || (Math.abs(this.cam.x - x) + Math.abs(this.cam.y - y)) * this.cam.z < 0.05) this.fling = null;
+      }
+    }
+    const v = this.vis, c = this.cam;
+    if (!this.easing) { v.x = c.x; v.y = c.y; v.z = c.z; return; }
+    // 1/z로 섞으면 확대할 때 손가락·마우스가 가리키는 곳이 제자리에 있어요
+    const a = 1 - Math.exp(-dt / this.easing), u = 1 / v.z + (1 / c.z - 1 / v.z) * a;
+    v.x += (c.x - v.x) * a; v.y += (c.y - v.y) * a; v.z = 1 / u;
+    if (Math.hypot(c.x - v.x, c.y - v.y) * c.z * this.dpr < 0.6 && Math.abs(c.z / v.z - 1) < 0.0008) { this.easing = 0; v.x = c.x; v.y = c.y; v.z = c.z; }
+  }
+  // 멀리 갈 때는 다 훑지 않고 가까이에서부터 미끄러져 들어가요
+  glide(ms) {
+    const v = this.vis, c = this.cam, far = this.H / c.z * 0.9, dy = c.y - v.y;
+    if (Math.abs(dy) > far) v.y = c.y - Math.sign(dy) * far;
+    this.easing = ms;
+  }
+  // 손이나 펜이 닿으면 움직이던 것을 바로 멈춤
+  halt() { this.fling = null; if (this.easing) { this.easing = 0; this.vis = { ...this.cam }; } }
+  moved() { const p = this.painted, k = this.vis.z * this.dpr; return !p || p.k !== k || p.x !== Math.round(-this.vis.x * k) || p.y !== Math.round(-this.vis.y * k); }
+  freeSnap() { if (this.snap) { this.snap.cv.width = this.snap.cv.height = 0; this.snap = null; } }
+  // 보는 자리만 바뀌었을 때: 그려 둔 것을 밀고 새로 보이는 띠만 그려요
+  moveBase() {
+    const p = this.painted, k = this.vis.z * this.dpr, x = Math.round(-this.vis.x * k), y = Math.round(-this.vis.y * k), w = this.base.width, h = this.base.height, c = this.bctx;
+    if (!p) return this.renderBase();
+    if (p.k !== k) return this.zoomBase(k, x, y);
+    const dx = x - p.x, dy = y - p.y;
+    if (p.rough || Math.abs(dx) > w * 0.7 || Math.abs(dy) > h * 0.7) return this.renderBase();
+    c.save(); c.setTransform(1, 0, 0, 1, 0, 0); c.globalCompositeOperation = 'copy'; c.drawImage(this.base, dx, dy); c.restore();
+    if (dy) this.paint({ x0: 0, y0: dy > 0 ? 0 : h + dy, x1: w, y1: dy > 0 ? dy : h });
+    if (dx) this.paint({ x0: dx > 0 ? 0 : w + dx, y0: Math.max(0, dy), x1: dx > 0 ? dx : w, y1: Math.min(h, h + dy) });
+    this.painted = { k, x, y }; this.shown = null; this.dirty = true;
+  }
+  // 확대하는 동안: 쪽에 쓴 것이 많아 다시 그리기 무거우면, 그려 둔 그림을 늘려 보여 주고 가끔만 새로 그려요
+  zoomBase(k, x, y) {
+    const now = performance.now(); let n = this.snap;
+    if (!n && this.cost < 5) return this.renderBase();
+    if (!n || now - n.at > Math.max(120, this.cost * 6)) {
+      this.renderBase();
+      if (!n) n = this.snap = { cv: document.createElement('canvas') };
+      if (n.cv.width !== this.base.width || n.cv.height !== this.base.height) { n.cv.width = this.base.width; n.cv.height = this.base.height; }
+      const c = n.cv.getContext('2d'); if (!c) { this.snap = null; return; }
+      c.globalCompositeOperation = 'copy'; c.drawImage(this.base, 0, 0); n.at = performance.now(); n.p = this.painted; return;
+    }
+    const c = this.bctx, q = k / n.p.k;
+    c.setTransform(1, 0, 0, 1, 0, 0); c.fillStyle = '#e9e9e8'; c.fillRect(0, 0, this.base.width, this.base.height);
+    c.fillStyle = '#fff'; for (const l of this.lay) { const [, ox, oy] = this.org(l); if (oy < this.base.height && oy + l.p.h * k > 0) c.fillRect(ox, oy, l.p.w * k, l.p.h * k); }
+    c.drawImage(n.cv, x - n.p.x * q, y - n.p.y * q, n.cv.width * q, n.cv.height * q);
+    this.painted = { k, x, y, rough: 1 }; this.shown = null; this.dirty = true;
   }
   fit() {
     this.cam.z = C.fitZoom(this.W);
@@ -766,56 +949,66 @@ class Board {
   }
   goPage(i) {
     i = Math.max(0, Math.min(this.lay.length - 1, i));
-    this.cam.y = this.lay[i].y - 12 / this.cam.z; this.camChanged();
+    this.cam.y = this.lay[i].y - 12 / this.cam.z; this.camChanged(true, true);
   }
   // mine: 이 기기에서 움직인 것. 다른 기기도 모두 따라와요 (따라 움직인 것은 다시 보내지 않아요)
-  camChanged(mine = true) { this.clampCam(); this.dirtyBase = true; if (mine) { this.pin = null; if (S.boards.includes(this)) Sync.local(this.view()); } updatePageBar(); this.scheduleHires(); }
-  zoomAt(sx, sy, nz) {
+  // ease: 바로 가지 않고 미끄러져 가기
+  camChanged(mine = true, ease = false) { this.clampCam(); this.fling = null; if (ease && this.painted) this.glide(mine ? 55 : 70); else this.easing = 0; this.dirty = true; if (mine) { this.pin = null; if (S.boards.includes(this)) Sync.local(this.view()); } updatePageBar(); this.scheduleHires(); }
+  zoomAt(sx, sy, nz, ease = false) {
     nz = Math.min(C.ZOOM_MAX, Math.max(C.ZOOM_MIN, nz));
     const w = this.toWorld(sx, sy);
     this.cam.z = nz; this.cam.x = w.x - sx / nz; this.cam.y = w.y - sy / nz;
-    this.camChanged();
+    this.camChanged(true, ease);
   }
 
   // ----- 렌더 -----
   renderBase() {
-    const c = this.bctx, d = this.dpr, z = this.cam.z;
-    c.setTransform(1, 0, 0, 1, 0, 0);
-    c.fillStyle = '#e9e9e8'; c.fillRect(0, 0, this.base.width, this.base.height);
-    const top = this.cam.y, bot = this.cam.y + this.H / z;
+    const t = performance.now(), k = this.vis.z * this.dpr;
+    this.paint({ x0: 0, y0: 0, x1: this.base.width, y1: this.base.height });
+    this.painted = { k, x: Math.round(-this.vis.x * k), y: Math.round(-this.vis.y * k) };
+    this.areas = []; this.shown = null;
+    this.dirtyBase = false; this.dirty = true;
+    this.cost = this.cost * 0.7 + (performance.now() - t) * 0.3;
+    if (this.snap && !this.gesture && !this.easing) this.freeSnap();
+  }
+  // 그림판의 네모(화면 점) 안을 새로 그림
+  paint(r) {
+    const c = this.bctx, d = this.dpr, z = this.vis.z, w = r.x1 - r.x0, h = r.y1 - r.y0; if (w <= 0 || h <= 0) return;
     const hide = this.drag ? this.sel.ids : null;
+    c.save(); c.setTransform(1, 0, 0, 1, 0, 0); c.beginPath(); c.rect(r.x0, r.y0, w, h); c.clip();
+    c.fillStyle = '#e9e9e8'; c.fillRect(r.x0, r.y0, w, h);
     for (const l of this.lay) {
-      if (l.y + l.p.h < top || l.y > bot) continue;
-      c.setTransform(d * z, 0, 0, d * z, -this.cam.x * z * d, (l.y - this.cam.y) * z * d);
+      const [k, ox, oy] = this.org(l), m = 9 * d;
+      if (oy + l.p.h * k < r.y0 - m || oy > r.y1 + m) continue;
+      c.setTransform(k, 0, 0, k, ox, oy);
       c.save(); c.shadowColor = 'rgba(27,42,51,0.10)'; c.shadowBlur = 6 * d; c.shadowOffsetY = 1 * d;
       c.fillStyle = '#fff'; c.fillRect(0, 0, l.p.w, l.p.h); c.restore();
       c.strokeStyle = '#d3e0e7'; c.lineWidth = 1 / z; c.strokeRect(0, 0, l.p.w, l.p.h);
       c.save(); c.beginPath(); c.rect(0, 0, l.p.w, l.p.h); c.clip();
-      drawPage(c, this.nb, l.p, z, hide, { x0: this.cam.x, y0: top - l.y, x1: this.cam.x + this.W / z, y1: bot - l.y });
+      drawPage(c, this.nb, l.p, z, hide, { x0: (r.x0 - ox) / k, y0: (r.y0 - oy) / k, x1: (r.x1 - ox) / k, y1: (r.y1 - oy) / k });
       drawHard(c, this.nb, l.p);
       c.restore();
     }
-    this.areas = []; this.shown = null;
-    this.dirtyBase = false; this.dirty = true;
+    c.restore();
   }
   // 쪽 좌표의 네모 → 화면 점 네모 (화면 밖이면 null)
   toDev(pid, a) {
     const l = this.layOf(pid); if (!l) return null;
-    const k = this.cam.z * this.dpr, ox = -this.cam.x * k, oy = (l.y - this.cam.y) * k;
+    const [k, ox, oy] = this.org(l);
     const x0 = Math.max(0, Math.floor(Math.max(0, a.x0) * k + ox) - 1), y0 = Math.max(0, Math.floor(Math.max(0, a.y0) * k + oy) - 1);
     const x1 = Math.min(this.base.width, Math.ceil(Math.min(l.p.w, a.x1) * k + ox) + 1), y1 = Math.min(this.base.height, Math.ceil(Math.min(l.p.h, a.y1) * k + oy) + 1);
     return x1 > x0 && y1 > y0 ? { x0, y0, x1, y1 } : null;
   }
   // 바뀐 자리만 다시 그려요
   renderAreas() {
-    const c = this.bctx, k = this.dpr * this.cam.z, hide = this.drag && this.sel ? this.sel.ids : null;
+    const c = this.bctx, k = this.dpr * this.vis.z, hide = this.drag && this.sel ? this.sel.ids : null;
     for (const a of this.areas) {
       const l = this.layOf(a.pid), d = this.toDev(a.pid, a); if (!l || !d) continue;
-      const ox = -this.cam.x * k, oy = (l.y - this.cam.y) * k;
+      const [, ox, oy] = this.org(l);
       c.save();
       c.setTransform(1, 0, 0, 1, 0, 0); c.beginPath(); c.rect(d.x0, d.y0, d.x1 - d.x0, d.y1 - d.y0); c.clip();
       c.setTransform(k, 0, 0, k, ox, oy); c.beginPath(); c.rect(0, 0, l.p.w, l.p.h); c.clip();
-      drawPage(c, this.nb, l.p, this.cam.z, hide, { x0: (d.x0 - ox) / k, y0: (d.y0 - oy) / k, x1: (d.x1 - ox) / k, y1: (d.y1 - oy) / k });
+      drawPage(c, this.nb, l.p, this.vis.z, hide, { x0: (d.x0 - ox) / k, y0: (d.y0 - oy) / k, x1: (d.x1 - ox) / k, y1: (d.y1 - oy) / k });
       drawHard(c, this.nb, l.p);
       c.restore();
       this.stale = joinBox(this.stale, d);
@@ -837,7 +1030,7 @@ class Board {
     return box || { x0: 0, y0: 0, x1: 0, y1: 0 };
   }
   renderOverlay() {
-    const c = this.ctx, d = this.dpr, z = this.cam.z;
+    const c = this.ctx, d = this.dpr, z = this.vis.z;
     c.setTransform(1, 0, 0, 1, 0, 0);
     // 바뀐 자리만 옮겨 그려요 (큰 태블릿 화면을 매번 통째로 옮기면 펜이 늦어져요)
     const now0 = this.overlayBox();
@@ -850,7 +1043,7 @@ class Board {
     } else c.drawImage(this.base, 0, 0);
     const toPage = (pid) => {
       const l = this.layOf(pid); if (!l) return false;
-      c.setTransform(d * z, 0, 0, d * z, -this.cam.x * z * d, (l.y - this.cam.y) * z * d);
+      const [k, ox, oy] = this.org(l); c.setTransform(k, 0, 0, k, ox, oy);
       return l;
     };
     // 상대가 쓰고 있는 획
@@ -946,14 +1139,15 @@ class Board {
     cv.addEventListener('wheel', (e) => {
       e.preventDefault();
       const { sx, sy } = this.evPos(e);
-      if (e.ctrlKey || e.metaKey) this.zoomAt(sx, sy, this.cam.z * Math.exp(-e.deltaY * 0.01));
-      else { const k = e.deltaMode === 1 ? 30 : 1; this.cam.x += (e.shiftKey ? e.deltaY : e.deltaX) * k / this.cam.z; this.cam.y += (e.shiftKey ? 0 : e.deltaY) * k / this.cam.z; this.camChanged(); }
+      if (e.ctrlKey || e.metaKey) this.zoomAt(sx, sy, this.cam.z * Math.exp(-e.deltaY * 0.01), Math.abs(e.deltaY) >= 8);
+      else { const k = e.deltaMode === 1 ? 30 : 1; this.cam.x += (e.shiftKey ? e.deltaY : e.deltaX) * k / this.cam.z; this.cam.y += (e.shiftKey ? 0 : e.deltaY) * k / this.cam.z; this.camChanged(true, e.deltaMode === 1 || Math.abs(e.deltaY) + Math.abs(e.deltaX) >= 40); }
     }, { passive: false });
   }
   setActiveBoard() { if (S.active !== this) { S.active = this; renderTabs(); updatePageBar(); sendFocus(this); } }
   down(e) {
     if (e.pointerType === 'touch' && this.isPalm(e)) return;   // 옆 노트에 닿은 손바닥이 '지금 노트'를 바꾸지 않게 가장 먼저 봐요
     const f = document.activeElement; if (f && f.tagName === 'INPUT') f.blur();   // 글자 칸을 고른 채로 남으면 화면을 따라가지 않아요
+    for (const b of S.boards) b.halt();
     this.setActiveBoard();
     closePop();
     const pos = this.evPos(e);
@@ -1005,7 +1199,7 @@ class Board {
     const pts = [...this.touches.values()];
     const c = pts.reduce((a, p) => ({ x: a.x + p.sx / pts.length, y: a.y + p.sy / pts.length }), { x: 0, y: 0 });
     const dist = pts.length > 1 ? Math.hypot(pts[0].sx - pts[1].sx, pts[0].sy - pts[1].sy) : 0;
-    this.gesture = { c, dist, z: this.cam.z, w: this.toWorld(c.x, c.y) };
+    this.gesture = { c, dist, z: this.cam.z, w: this.toWorld(c.x, c.y), n: pts.length, log: [] };
   }
   startPan(e, pos) {
     this.cv.setPointerCapture(e.pointerId);
@@ -1109,12 +1303,12 @@ class Board {
     }
     if (e.pointerType === 'touch' && this.touches.has(e.pointerId)) {
       this.touches.set(e.pointerId, pos);
-      if (this.gesture) return this.moveGesture();
+      if (this.gesture) return this.moveGesture(e);
     }
     if (this.pan && this.pan.id === e.pointerId) {
       this.cam.x = this.pan.x - (pos.sx - this.pan.sx) / this.cam.z;
       this.cam.y = this.pan.y - (pos.sy - this.pan.sy) / this.cam.z;
-      this.camChanged(); return;
+      this.camChanged(); this.track(this.pan, e, pos.sx, pos.sy, this.cam.z); return;
     }
     const evs = e.getCoalescedEvents ? e.getCoalescedEvents() : [];
     const list = evs.length ? evs : [e];
@@ -1166,13 +1360,23 @@ class Board {
       if (l) this.addLaser(l, w);
     }
   }
-  moveGesture() {
+  moveGesture(e) {
     const g = this.gesture, pts = [...this.touches.values()];
     const c = pts.reduce((a, p) => ({ x: a.x + p.sx / pts.length, y: a.y + p.sy / pts.length }), { x: 0, y: 0 });
     let z = g.z;
     if (pts.length > 1 && g.dist > 0) z = Math.min(8, Math.max(0.12, g.z * Math.hypot(pts[0].sx - pts[1].sx, pts[0].sy - pts[1].sy) / g.dist));
     this.cam.z = z; this.cam.x = g.w.x - c.x / z; this.cam.y = g.w.y - c.y / z;
-    this.camChanged();
+    this.camChanged(); this.track(g, e, c.x, c.y, z);
+  }
+  // 손가락의 빠르기를 재 뒀다가, 떼는 순간 빨랐으면 그대로 조금 더 미끄러져요
+  // 기기가 바빠 늦게 처리해도 맞게, 손가락이 움직인 그때의 시각을 써요
+  track(g, e, x, y, z) { const t = e.timeStamp || performance.now(); g.log = (g.log || []).filter((p) => t - p.t < 100); g.log.push({ t, x, y, z }); }
+  toss(g, e) {
+    const t = e.timeStamp || performance.now(), log = (g.log || []).filter((p) => t - p.t < 120), a = log[0], b = log[log.length - 1];
+    if (!a || b.t - a.t < 12 || t - b.t > 80 || Math.abs(b.z / a.z - 1) > 0.02) return;   // 멈췄다 뗀 것과 확대한 것은 빼고
+    let x = (b.x - a.x) / (b.t - a.t), y = (b.y - a.y) / (b.t - a.t);
+    if (Math.abs(y) > Math.abs(x) * 2) x = 0; else if (Math.abs(x) > Math.abs(y) * 2) y = 0;
+    const v = Math.hypot(x, y), cap = Math.min(1, 4 / v); if (v > 0.3) this.fling = { x: x * cap, y: y * cap };
   }
   up(e, cancel = false) {
     if (e.pointerType === 'pen') S.penUpAt = performance.now();
@@ -1180,11 +1384,14 @@ class Board {
       this.touches.delete(e.pointerId);
       if (this.gesture) {
         // 여러 손가락 탭으로 실행 취소하던 기능은 없앴어요. 손바닥이 두 군데 닿아도 탭으로 보여서 필기가 되돌아갔어요
-        if (this.touches.size === 0) this.gesture = null; else this.startGesture();
+        // 두 손가락은 조금 어긋나게 떨어져요. 첫 손가락을 뗄 때 빠르기를 이어받아요
+        const g = this.gesture; if (cancel) g.log = [];
+        if (this.touches.size === 0) { this.gesture = null; if (!cancel) this.toss(g.n < 2 && g.from && g.log.length < 2 ? g.from : g, e); }
+        else { this.startGesture(); this.gesture.from = g; }
         return;
       }
     }
-    if (this.pan && this.pan.id === e.pointerId) { this.pan = null; return; }
+    if (this.pan && this.pan.id === e.pointerId) { const g = this.pan; this.pan = null; if (!cancel && e.pointerType === 'touch') this.toss(g, e); return; }
     if (this.toolPtr && this.toolPtr.id === e.pointerId) {
       const t = this.toolPtr, at = this.evPos(e); this.toolPtr = null;
       if (t.tool === 'hard' && !cancel && Math.hypot(at.sx - t.sx, at.sy - t.sy) < 16) tapHard(this, t.pid, t.x, t.y);
@@ -1355,8 +1562,8 @@ function positionSelBar(b) {
   const strokes = l.p.strokes.filter((s) => b.sel.ids.has(s.id));
   const box = b.selBox(strokes); if (!box) return;
   const br = b.el.getBoundingClientRect(), ar = $('#app').getBoundingClientRect();
-  const sx = (box.x0 - b.cam.x) * b.cam.z + br.left - ar.left;
-  const sy = (box.y0 + l.y - b.cam.y) * b.cam.z + br.top - ar.top;
+  const sx = (box.x0 - b.vis.x) * b.vis.z + br.left - ar.left;
+  const sy = (box.y0 + l.y - b.vis.y) * b.vis.z + br.top - ar.top;
   bar.hidden = false;
   const bw = bar.offsetWidth || 260;
   bar.style.left = Math.max(6, Math.min(ar.width - bw - 6, sx)) + 'px';
@@ -1409,13 +1616,16 @@ function paste() {
 function dirtyAll() { for (const b of S.boards) b.dirtyBase = true; }
 function loop() {
   requestAnimationFrame(loop);
+  const now = performance.now();
   if (Split.at !== null) try { Split.move(); } catch (err) { console.error(err); }   // 크기를 바꾼 그 자리에서 바로 그려야 깜빡이지 않아요
   for (const b of S.boards) {
     if (!b.W) continue;
     try {
-      if (b.dirtyBase) b.renderBase(); else if (b.areas.length) b.renderAreas();
+      b.step(now);
+      if (b.dirtyBase) b.renderBase(); else if (b.moved()) b.moveBase(); else if (b.painted.rough && !b.gesture) b.renderBase();   // 확대가 끝나면 또렷하게
+      if (b.areas.length) b.renderAreas();
       if (b.dirty) b.renderOverlay();
-    } catch (err) { console.error(err); b.dirtyBase = false; b.dirty = false; b.areas = []; b.shown = null; for (let i = 0; i < 5; i++) { b.ctx.restore(); b.bctx.restore(); } }
+    } catch (err) { console.error(err); b.dirtyBase = false; b.dirty = false; b.areas = []; b.shown = null; b.painted = b.painted || { k: 0, x: 0, y: 0 }; for (let i = 0; i < 5; i++) { b.ctx.restore(); b.bctx.restore(); } }
   }
 }
 
@@ -1631,7 +1841,7 @@ function followLive(m) {
   // 함께 보는 자리 가까이에서 쓸 때만. 이미 다른 쪽으로 넘어갔으면(쓰던 기기는 펜을 떼면 따라와요) 되돌아가지 않아요
   const at = Sync.views[m.nb] && C.viewToCam(Sync.views[m.nb], b.W, b.lay); if (at && (y < at.y || y > at.y + vh * 2)) return;
   b.cam.x = Math.min(Math.max(b.cam.x, x - vw + mx), x - mx); b.cam.y = Math.min(Math.max(b.cam.y, y - vh + my), y - my);
-  b.camChanged(false);
+  b.camChanged(false, true);
 }
 
 // ---------------- 도구 막대 ----------------
@@ -1860,14 +2070,28 @@ async function imageToPage(file) {
     for (let k = Math.min(1, 1600 / img.naturalWidth); k > 0.05; k *= 0.7) {
       cv.width = Math.max(1, Math.round(img.naturalWidth * k)); cv.height = Math.max(1, Math.round(img.naturalHeight * k));
       const c = cv.getContext('2d'); if (!c) continue;
+      c.imageSmoothingQuality = 'high';
       c.fillStyle = '#fff'; c.fillRect(0, 0, cv.width, cv.height); c.drawImage(img, 0, 0, cv.width, cv.height);
-      const data = cv.toDataURL('image/jpeg', 0.85); if (data.length < 50) continue;
-      const h = Math.round(C.PAGE_W * cv.height / cv.width);
+      const data = cv.toDataURL('image/jpeg', 0.9); if (data.length < 50) continue;
+      const h = Math.round(C.PAGE_W * cv.height / cv.width), was = cv.width;
+      const pg = C.newPage('blank', newAsset(data), h), src = await bigCopy(cv, img, was).catch(() => null);
       cv.width = cv.height = 0;
-      return C.newPage('blank', newAsset(data), h);
+      if (src) pg.src = src;
+      return pg;
     }
     throw new Error('그림이 너무 커요. 나눠서 올려 주세요');
   } finally { URL.revokeObjectURL(url); }
+}
+// 확대해서 볼 큰 사진. 찍은 곳 같은 정보가 상대에게 가지 않게 파일을 그대로 보내지 않고 다시 저장해요
+const BIG_W = 4096, BIG_AREA = 16e6;
+const toJpeg = (cv, q) => new Promise((r) => cv.toBlob(r, 'image/jpeg', q));
+async function bigCopy(cv, img, was) {
+  const w = img.naturalWidth, k = Math.min(1, BIG_W / w, Math.sqrt(BIG_AREA / (w * img.naturalHeight)));
+  if (w * k <= was * 1.1) return null;
+  cv.width = Math.round(w * k); cv.height = Math.round(img.naturalHeight * k);
+  const c = cv.getContext('2d'); if (!c) return null;
+  c.imageSmoothingQuality = 'high'; c.fillStyle = '#fff'; c.fillRect(0, 0, cv.width, cv.height); c.drawImage(img, 0, 0, cv.width, cv.height);
+  const b = await toJpeg(cv, 0.92); return b && b.size > 1000 ? { id: Orig.add(b), w: cv.width } : null;
 }
 // 쪽 범위 묻기. 취소하면 null
 function rangeDlg(title, n) {
@@ -1886,8 +2110,8 @@ function rangeDlg(title, n) {
   });
 }
 async function pdfToPages(file) {
-  const lib = await getPdfjs();
-  const doc = await lib.getDocument(pdfOpts({ data: await file.arrayBuffer() })).promise;
+  const lib = await getPdfjs(), bytes = new Uint8Array(await file.arrayBuffer());
+  const doc = await lib.getDocument(pdfOpts({ data: bytes.slice() })).promise;
   try {
     const n = doc.numPages;
     let list = Array.from({ length: n }, (_, i) => i + 1);
@@ -1900,8 +2124,52 @@ async function pdfToPages(file) {
       const { data, h } = await renderPdfPage(await doc.getPage(i));
       pages.push(C.newPage('blank', newAsset(data), h));
     }
+    toast('확대해도 또렷하게 준비하는 중…', 20000);
+    await sharpPdf(lib, doc, bytes, list, pages).catch((e) => console.warn('원본 준비', e));
     return pages;
   } finally { doc.destroy().catch(() => {}); }
+}
+// 넣은 쪽에 원본을 붙여요. 고르지 않은 쪽(답지 등)은 상대에게 가면 안 되니까 고른 쪽만 떼어 낸 PDF를 쓰고,
+// 떼어 낸 것이 원래와 똑같이 보일 때만 믿어요. 안 되면 한 쪽씩 큰 그림으로 대신해요
+async function sharpPdf(lib, doc, bytes, list, pages) {
+  const most = Math.min(O_MAX, Math.max(15e6, list.length * 4e6));
+  let cut = null;
+  try {
+    const { cutPdf } = await import('./pdfcut.js');
+    cut = await cutPdf(bytes, list);
+    if (cut.length > most || !(await samePages(lib, doc, cut, list))) cut = null;
+  } catch (e) { console.info('쪽만 떼어 내지 못함:', e.message); }
+  if (!cut && list.length === doc.numPages && list.every((n, i) => n === i + 1) && bytes.length <= most) cut = bytes;   // 모든 쪽을 골랐으면 파일 그대로
+  if (cut) { const id = Orig.add(new Blob([cut], { type: 'application/pdf' })); pages.forEach((p, i) => { p.src = { id, n: i + 1 }; }); return; }
+  const cv = document.createElement('canvas');
+  for (let i = 0; i < pages.length; i++) {
+    toast(`확대해도 또렷하게 준비하는 중 ${i + 1} / ${pages.length}`, 8000);
+    const pg = await doc.getPage(list[i]), v0 = pg.getViewport({ scale: 1 }), vp = pg.getViewport({ scale: Math.min(BIG_W / v0.width, Math.sqrt(BIG_AREA / (v0.width * v0.height))) });
+    cv.width = Math.round(vp.width); cv.height = Math.round(vp.height);
+    const c = cv.getContext('2d'); if (!c) return;
+    c.fillStyle = '#fff'; c.fillRect(0, 0, cv.width, cv.height); await pg.render({ canvasContext: c, viewport: vp }).promise;
+    const b = await toJpeg(cv, 0.88); if (b) pages[i].src = { id: Orig.add(b), w: cv.width };
+    try { pg.cleanup(); } catch {}
+  }
+  cv.width = cv.height = 0;
+}
+async function samePages(lib, doc, cut, list) {
+  const two = await lib.getDocument(pdfOpts({ data: cut.slice() })).promise;
+  try {
+    if (two.numPages !== list.length) return false;
+    const draw = async (d, n) => {
+      const pg = await d.getPage(n), v0 = pg.getViewport({ scale: 1 }), vp = pg.getViewport({ scale: 600 / v0.width }), cv = document.createElement('canvas');
+      cv.width = Math.round(vp.width); cv.height = Math.round(vp.height); const c = cv.getContext('2d', { willReadFrequently: true });
+      c.fillStyle = '#fff'; c.fillRect(0, 0, cv.width, cv.height); await pg.render({ canvasContext: c, viewport: vp }).promise;
+      const px = c.getImageData(0, 0, cv.width, cv.height).data; cv.width = cv.height = 0; try { pg.cleanup(); } catch {} return px;
+    };
+    for (let i = 0; i < list.length; i++) {
+      const [a, b] = [await draw(doc, list[i]), await draw(two, i + 1)]; if (a.length !== b.length) return false;
+      let off = 0; for (let k = 0; k < a.length; k += 4) if (Math.abs(a[k] - b[k]) + Math.abs(a[k + 1] - b[k + 1]) + Math.abs(a[k + 2] - b[k + 2]) > 60) off++;
+      if (off > 40) return false;
+    }
+    return true;
+  } finally { two.destroy().catch(() => {}); }
 }
 
 // ---------------- 교재 고르기 ----------------
@@ -2222,6 +2490,7 @@ const usedImages = () => [...new Set(['t', 's'].flatMap((nb) => S.doc.nb[nb].pag
 async function exportJSON() {
   // 이번에 아직 안 펼쳐 본 쪽의 그림은 저장소에서 꺼내 담아요
   const assets = {}; for (const id of usedImages()) { const d = S.assets[id] || await DB.get('assets', id); if (d) assets[id] = d; }
+  for (const id of usedOrigs()) { const d = await Orig.dataUrl(id); if (d) assets[id] = d; }
   saveFile(new Blob([JSON.stringify({ app: 'yjnote', v: 1, room: S.room, doc: S.doc, assets })], { type: 'application/json' }), `${S.room}-수업노트.json`);
 }
 function importJSON() {
@@ -2230,7 +2499,7 @@ function importJSON() {
     try {
       const data = JSON.parse(await inp.files[0].text());
       if (data.app !== 'yjnote' || !C.validDoc(data.doc)) throw new Error('이 앱의 수업 파일이 아니에요');
-      for (const [id, d] of Object.entries(data.assets || {})) addAsset(id, d);
+      for (const [id, d] of Object.entries(data.assets || {})) { const o = Orig.ok(id) && Orig.parse(String(d)); if (o) Orig.put(id, o); else addAsset(id, d); }
       await keepOld(S.doc, S.docAt, '불러오기 전');   // 파일을 잘못 골라도 메뉴의 '바뀌기 전 노트'로 돌아올 수 있게
       data.doc.hist = C.mergeHist(data.doc.hist, S.doc.hist);
       adoptDoc(data.doc); Net.sendState();
@@ -2956,7 +3225,7 @@ const Net = {
   opened(c) {
     c._last = Date.now();
     const dc = c.dataChannel;
-    if (dc) { dc.bufferedAmountLowThreshold = 256 * 1024; dc.onbufferedamountlow = () => { if (S.role === 't') this.pumpV(c); else if (c === this.conn) this.pump(); }; }
+    if (dc) { dc.bufferedAmountLowThreshold = 64 * 1024; dc.onbufferedamountlow = () => { if (S.role === 't') this.pumpV(c); else if (c === this.conn) this.pump(); }; }
     if (S.role === 's' && c === this.conn) {
       clearTimeout(this.openT);
       this.status('선생님이 확인하는 중', 'wait');
@@ -3179,7 +3448,7 @@ const Net = {
   },
   viewerMessage(c, m) {
     if (m.t === 'bye') this.dropped(c);
-    else if (['need', 'stateUp', 'asset', 'op', 'live', 'liveEnd', 'laser', 'view', 'ask'].includes(m.t)) onMessage(m, c);
+    else if (['need', 'orig', 'stateUp', 'asset', 'op', 'live', 'liveEnd', 'laser', 'view', 'ask'].includes(m.t)) onMessage(m, c);
   },
   // 선생님 쪽 연결 하나(학생 기기나 보조 화면)에 차례대로 보냄
   vsend(c, obj) { if (c && c.open) this.many([c], obj); },
@@ -3205,7 +3474,18 @@ const Net = {
       const q = c._q.length ? c._q : c._a;
       try { c.send(q[0]); q.shift(); } catch (e) { console.warn(e); break; }
     }
+    if (!c._q.length && !c._a.length) this.pumpO(c);
   },
+  // 원본 파일(_o)은 맨 나중에, 한 번에 조금만 쌓아 둬요. 많이 쌓으면 그 뒤에 쓴 필기가 늦게 가요
+  pumpO(c) {
+    const q = c._o, dc = c.dataChannel; if (!q) return;
+    while (q.length && c.open && (!dc || dc.bufferedAmount < 160 * 1024)) {
+      const e = q[0];
+      try { c.send(JSON.stringify({ t: 'orig', id: e.id, k: e.k, i: e.i, n: e.n, d: b64(e.u.subarray(e.i * O_SZ, (e.i + 1) * O_SZ)) })); } catch (err) { console.warn(err); break; }
+      if (++e.i >= e.n) q.shift();
+    }
+  },
+  toOne(c, obj) { if (S.role === 't') this.vsend(c, obj); else this.raw(obj); },
   fan(obj) { if (S.role === 't') this.many([...this.viewers].filter((c) => !c._wait), obj); },                 // 보조 화면 모두에게
   toStudents(obj) { if (S.role === 't') this.many(this.ready(), obj); },               // 학생 기기 모두에게
   relay(from, obj) { this.many([...this.ready(), ...this.viewers].filter((c) => c !== from), obj); },   // 보낸 기기만 빼고
@@ -3305,6 +3585,7 @@ const Net = {
     while (this.q.length && (!dc || dc.bufferedAmount < 1024 * 1024)) {
       try { c.send(this.q[0]); this.q.shift(); } catch (e) { console.warn(e); break; }
     }
+    if (!this.q.length) this.pumpO(c);
   },
   // ephemeral=true 이면 연결이 없을 때 버림
   send(obj, ephemeral = false) {
@@ -3491,8 +3772,10 @@ function onMessage(m, c = null) {
       if (S.role === 't') Net.relay(c, { t: 'asset', id: m.id, d: m.d });
       break;
     }
+    case 'orig': Orig.take(m); break;
     case 'need': {
       if (typeof m.id !== 'string') break;
+      if (Orig.ok(m.id)) { Orig.serve(S.role === 't' ? c : Net.conn, m.id, m.i); break; }
       loadAsset(m.id).then((d) => { if (!d) return; const a = { t: 'asset', id: m.id, d }; if (S.role === 't') Net.vsend(c, a); else Net.raw(a); });
       break;
     }
@@ -3512,6 +3795,7 @@ function onMessage(m, c = null) {
         S.fresh = false;
       }
       applyAny(m.nb, m.op, true);
+      if (m.op.k === 'pageAdd' || m.op.k === 'batch') fetchOrigs();
       if (S.role === 't') Net.relay(c, { t: 'op', nb: m.nb, op: m.op });
       break;
     }
@@ -3775,4 +4059,4 @@ if ('serviceWorker' in navigator && location.protocol === 'https:' && !isNativeA
   addEventListener('load', () => navigator.serviceWorker.register('sw.js').catch(() => {}));
 }
 // 테스트용으로 내부 상태 노출
-window.__yj = { S, Net, C, V, hires, enter, doOp, addPages, get Sync() { return Sync; } };
+window.__yj = { S, Net, C, V, hires, Orig, sharpPdf, getPdfjs, pdfOpts, importFile, enter, doOp, addPages, get Sync() { return Sync; } };

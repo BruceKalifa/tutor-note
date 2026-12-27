@@ -17,3 +17,7 @@ node tests/e2e/run.mjs --only=1,2 --mode=split --out=<결과 폴더>
 - 실제 갤럭시탭·S펜·APK, 실제 인터넷 지연은 확인하지 못해요. 펜 신호가 시스템에 끊기는 경우는 화면 안에서 흉내 내요.
 
 경계선 끌기: `node tests/e2e/divider.mjs`
+
+올린 PDF·사진이 확대해도 또렷한지: `python tests/e2e/make-sharp-files.py <폴더>` 다음에 `node tests/e2e/sharp.mjs <폴더>`
+
+밀기·넘기기·확대가 부드러운지: `node tests/e2e/smooth.mjs`

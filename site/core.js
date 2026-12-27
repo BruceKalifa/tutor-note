@@ -110,7 +110,7 @@ export function applyOp(doc, nb, op) {
     case 'bg': {
       const pg = findPage(doc, nb, op.id); if (!pg) return;
       if ('tpl' in op) pg.tpl = op.tpl;
-      if ('img' in op) pg.img = op.img;
+      if ('img' in op) { pg.img = op.img; if (op.src) pg.src = op.src; else delete pg.src; }
       if ('h' in op) pg.h = op.h;
       break;
     }
@@ -454,8 +454,17 @@ export function recognizeShape(raw) {
   let maxDev = 0;
   for (const p of pts) maxDev = Math.max(maxDev, distSeg(p[0], p[1], a[0], a[1], z[0], z[1]));
   if (len > diag * 0.85 && path < len * 1.35 && maxDev < Math.max(4, len * 0.07)) return { type: 'line', pts: lineShape(a, z), a, b: z };
-  if (path > diag * 1.6) { const ring = closeRing(pts, diag); if (ring) return closedShape(ring, diag); }
-  return openShape(pts, diag, path);
+  const fine = resample(all, Math.round(Math.min(200, Math.max(96, path / 3))));   // 물결이 여러 번인 그래프는 촘촘히 봐야 모양이 남아요
+  if (path > diag * 1.6) {
+    const ring = closeRing(pts, diag);
+    if (ring) {
+      // 좁고 긴 포물선은 두 끝이 가까워도 닫힌 도형이 아니에요
+      const { par } = len > diag * 0.1 ? fitGraph(pts, diag) : {}; if (par && par.err < Math.max(1.2, diag * 0.015)) return { type: 'parabola', pts: par.make() };
+      const slim = len > diag * 0.1 ? fitNarrow(pts, diag) : null; if (slim && slim.err < Math.max(1.4, diag * 0.013)) return { type: 'parabola', pts: slim.make() };
+      return closedShape(ring, diag);
+    }
+  }
+  return openShape(pts, diag, path, fine);
 }
 
 // 끝이 시작점과 만났는지 보고, 지나쳐 겹치거나 삐져나온 끝은 잘라 냄
@@ -632,7 +641,7 @@ function fitArrow(pts, diag) {
   return { type: 'arrow', pts: arrowShape(a, tip, head), a, b: tip, head };
 }
 
-function openShape(pts, diag, path) {
+function openShape(pts, diag, path, fine = pts) {
   const arrow = fitArrow(pts, diag); if (arrow) return arrow;
   // 꺾은선(각), 원호, 포물선 중 실제 필기에 가장 가까운 것
   const cands = [];
@@ -644,11 +653,28 @@ function openShape(pts, diag, path) {
   }
   cands.sort((p, q) => p.err - q.err);
   // 꺾은선은 각 변이 곧을 때만 (물결처럼 휜 선은 아래에서 곡선으로 다듬음)
-  const best = cands.find((c) => (c.type === 'poly' ? c.err < Math.max(1.5, diag * 0.02) : c.err < diag * 0.045));
-  if (best) return { type: best.type, pts: best.make() };
-  // 길게 그린 물결·S자 곡선은 떨림만 다듬어서 매끈하게
-  if (diag >= 60 && path < diag * 4) { const c = smoothCurve(pts, diag); if (c) return { type: 'curve', pts: c }; }
-  return null;
+  let best = cands.find((c) => (c.type === 'poly' ? c.err < Math.max(1.5, diag * 0.02) : c.err < diag * 0.045));
+  if (best && diag < 60) return { type: best.type, pts: best.make() };
+  if (diag < 60) return null;
+  // 원호·포물선이 조금 어긋나면 다른 그래프나 자유 곡선이 훨씬 잘 맞는지 견줘 봐요
+  if (best && best.err < Math.max(0.7, diag * 0.003)) return { type: best.type, pts: best.make() };
+  const free = path < diag * 4 ? fairCurve(fine, diag) : null, { best: g, par } = path < diag * 7 ? fitGraph(fine, diag) : {};
+  if (g) g.line = g.make();
+  const slim = fitNarrow(fine, diag);
+  if (slim && slim.err < Math.max(1.4, diag * 0.013) && (!best || best.type !== 'poly' || slim.err < best.err * 0.75) && !(g && ['bell', 'sine'].includes(g.fn) && g.score < slim.err * 0.6)) { const line = evenly(slim.make()); if (hugs(line, fine, diag)) return { type: 'parabola', pts: line }; }
+  // 한쪽으로만 돌며 두 번 넘게 꺾인 것은 떨리면서 그린 둥근 곡선일 때가 많아요. |x|처럼 한 번 꺾은 것은 웬만하면 그대로
+  const way = v.slice(1, -1).map((p, i) => Math.sign(turn(Math.atan2(v[i + 2][1] - p[1], v[i + 2][0] - p[0]) - Math.atan2(p[1] - v[i][1], p[0] - v[i][0])))), bent = way.length > 1 && way.every((w) => w === way[0]) ? 1 : 0.5;
+  const good = g && hugs(g.line, fine, diag) && g.err < Math.max(1.2, diag * 0.016) && (!free || (free.cut ? g.most < Math.max(3, diag * 0.04) : g.err < free.err * 1.7 + diag * 0.002));
+  if ((!best || best.type === 'poly') && par && par.err < (best ? best.err * bent : Infinity) && par.err < Math.max(1.4, diag * 0.018) && !(good && g.score < par.err * 0.5) && (!free || free.cut || par.err < free.err * 1.9 + diag * 0.002)) { const line = par.make(); if (hugs(line, fine, diag)) best = { ...par, make: () => line }; }   // 좁고 긴 포물선
+  if (best && best.type === 'poly') return good && g.score < best.err * bent ? { type: 'curve', fn: g.fn, pts: g.line } : { type: 'poly', pts: best.make() };
+  if (best) {
+    const off = best.type === 'parabola' ? Math.min(best.err, par ? par.err : Infinity) : best.err;   // 가파른 포물선은 세로로 재면 많이 어긋나 보여요
+    if (good && g.score < off * (['exp', 'recip'].includes(g.fn) ? 0.85 : 0.5)) return { type: 'curve', fn: g.fn, pts: g.line };
+    if (free && off > Math.max(1.5, diag * 0.018) && free.err < off * 0.5) return { type: 'curve', pts: free.pts };
+    return { type: best.type, pts: best.make() };
+  }
+  if (good) return { type: 'curve', fn: g.fn, pts: g.line };
+  return free && { type: 'curve', pts: free.pts };
 }
 
 // 멈춘 채 얼마나 기다려야 도형으로 바꿀지(ms). size는 화면에서 보이는 크기(대각선).
@@ -800,24 +826,173 @@ export function fitParabola(pts, diag) {
   return best;
 }
 
-// 떨림을 걸러낸 뒤 카트멀-롬 곡선으로 매끈하게
-function smoothCurve(pts, diag) {
-  const v = rdp(pts, Math.max(2, diag * 0.025));
-  if (v.length < 3 || v.length > 24) return null;
-  const P = [v[0]].concat(v, [v[v.length - 1]]);
-  const out = [];
-  for (let i = 1; i < P.length - 2; i++) {
-    const p0 = P[i - 1], p1 = P[i], p2 = P[i + 1], p3 = P[i + 2];
-    const m = Math.max(4, Math.ceil(Math.hypot(p2[0] - p1[0], p2[1] - p1[1]) / 4));
-    for (let k = 0; k < m; k++) {
-      const t = k / m, t2 = t * t, t3 = t2 * t;
-      const f = (a0, a1, a2, a3) => 0.5 * (2 * a1 + (-a0 + a2) * t + (2 * a0 - 5 * a1 + 4 * a2 - a3) * t2 + (-a0 + 3 * a1 - 3 * a2 + a3) * t3);
-      out.push([round2(f(p0[0], p1[0], p2[0], p3[0])), round2(f(p0[1], p1[1], p2[1], p3[1])), 0.5]);
-    }
+// ---------- 그래프 ----------
+// 무게를 준 최소제곱: rows[i]·k ≈ y[i]
+function lsq(rows, y, w) {
+  const m = rows[0].length, A = Array.from({ length: m }, () => new Array(m).fill(0)), b = new Array(m).fill(0);
+  rows.forEach((r, i) => { for (let j = 0; j < m; j++) { const v = r[j] * w[i]; b[j] += v * y[i]; for (let k = 0; k <= j; k++) A[j][k] += v * r[k]; } });
+  for (let j = 0; j < m; j++) for (let k = j + 1; k < m; k++) A[j][k] = A[k][j];
+  return solve(A, b);
+}
+// 함수 모양들. basis(x, 모양값) → 곱해서 더할 것들. x는 0~1, tries는 처음에 넣어 볼 모양값
+const span = (a, b, n, log) => Array.from({ length: n }, (_, i) => (log ? a * (b / a) ** (i / (n - 1)) : a + (b - a) * i / (n - 1)));
+const GRAPHS = [
+  { fn: 'parabola', cost: 1, tries: [[]], step: [], basis: (x) => [1, x, x * x], ok: () => true, fits: (n) => n < 2 },
+  { fn: 'sine', cost: 1, tries: span(0.7, 10, 94).map((c) => [c]), step: [0.04], basis: (x, [c]) => [Math.sin(TAU * c * x), Math.cos(TAU * c * x), 1], ok: ([c]) => c > 0.68, fits: (n) => n > 0, near: (n, [c]) => Math.abs(c - n / 2) < 0.8 },
+  { fn: 'exp', cost: 1, tries: [...span(0.8, 14, 12, 1), ...span(0.8, 14, 12, 1).map((v) => -v)].map((v) => [v]), step: [0.4], basis: (x, [b]) => [Math.exp(b > 0 ? b * (x - 1) : b * x), 1], ok: ([b]) => Math.abs(b) > 0.7 && Math.abs(b) < 20, fits: (n) => !n },
+  { fn: 'recip', cost: 1, tries: span(0.015, 1.5, 14, 1).flatMap((v) => [[-v], [1 + v]]), step: [0.01], basis: (x, [h]) => [1 / (x - h), 1], ok: ([h]) => h < -0.008 || h > 1.008, fits: (n) => !n },
+  { fn: 'bell', cost: 1.05, tries: span(0.25, 0.75, 9).flatMap((m) => span(0.06, 0.3, 6, 1).map((v) => [m, v])), step: [0.02, 0.015], basis: (x, [m, v]) => [Math.exp(-((x - m) ** 2) / (2 * v * v)), 1], ok: ([m, v]) => v > 0.03 && Math.min(m, 1 - m) > v * 1.5, fits: (n) => n > 0 && n < 4 },
+  { fn: 'step', cost: 1, tries: span(0.25, 0.75, 7).flatMap((m) => span(5, 30, 6, 1).map((v) => [m, v])), step: [0.03, 2], basis: (x, [m, v]) => [1 / (1 + Math.exp(-v * (x - m))), 1], ok: ([m, v]) => v > 4 && v < 80 && m > 0.1 && m < 0.9, fits: (n) => !n },
+  { fn: 'cubic', cost: 1.1, tries: [[]], step: [], basis: (x) => { const t = 2 * x - 1; return [1, t, t * t, t * t * t]; }, ok: () => true, fits: (n) => n < 3 },
+  { fn: 'quartic', cost: 1.6, tries: [[]], step: [], basis: (x) => { const t = 2 * x - 1; return [1, t, t * t, t ** 3, t ** 4]; }, ok: () => true, fits: (n) => n > 1 && n < 5 },
+];
+const SINE = GRAPHS[1];
+// th만큼 돌린 자리에서 y = f(x)로 맞춰 봄. slope가 참이면 기울어진 축까지 찾는 중이라 a·x를 더해요
+function fitFn(G, F, slope = false, from = null) {
+  if (!G.fits(F.bumps)) return null;
+  const { x, y, w } = F, n = x.length, dot = (r, k) => r.reduce((t, v, i) => t + v * k[i], 0);
+  const few = n > 90 ? Array.from({ length: 60 }, (_, i) => Math.round(i * (n - 1) / 59)) : null, X = few && few.map((i) => x[i]), Y = few && few.map((i) => y[i]), W = few && few.map((i) => w[i]);
+  const at = (sh, rough) => {   // rough: 어림잡을 때는 점을 띄엄띄엄
+    if (!G.ok(sh)) return null;
+    const [x, y, w] = rough && few ? [X, Y, W] : [F.x, F.y, F.w], n = x.length, rows = x.map((v) => { const b = G.basis(v, sh); if (slope) b.push(v); return b; }), k = lsq(rows, y, w); if (!k) return null;
+    let e = 0; for (let i = 0; i < n; i++) e += w[i] * (dot(rows[i], k) - y[i]) ** 2;
+    return Number.isFinite(e) ? { e, sh, k, rows } : null;
+  };
+  let best = null; for (const t of from ? [from] : G.tries) { if (!from && G.near && !G.near(F.bumps, t)) continue; const q = at(t, true); if (q && (!best || q.e < best.e)) best = q; }
+  if (!best || !(best = at(best.sh, true))) return null;
+  let step = G.step.slice();
+  for (let i = 0; i < 24 && step.length && step[0] > G.step[0] * 4e-3; i++) {
+    let hit = false;
+    for (let j = 0; j < step.length; j++) for (const s of [1, -1]) { const sh = best.sh.slice(); sh[j] += s * step[j]; const q = at(sh, true); if (q && q.e < best.e) { best = q; hit = true; } }
+    if (!hit) step = step.map((v) => v / 2);
   }
-  const last = v[v.length - 1];
-  out.push([round2(last[0]), round2(last[1]), 0.5]);
+  if (!(best = at(best.sh))) return null;
+  let err = 0, most = 0; for (let i = 0; i < n; i++) { const e = Math.abs(dot(best.rows[i], best.k) - y[i]) * Math.sqrt(w[i]); err += e / n; most = Math.max(most, e); }
+  return { ...best, err, most, f: (v) => dot(slope ? [...G.basis(v, best.sh), v] : G.basis(v, best.sh), best.k) };
+}
+// 점들을 th 방향의 x축으로 옮김. x가 한쪽으로만 가지 않으면 null (함수의 그래프가 아니에요)
+function graphFrame(pts, diag, th) {
+  const c = Math.cos(th), s = Math.sin(th), q = pts.map((p) => [p[0] * c + p[1] * s, -p[0] * s + p[1] * c]), n = q.length;
+  let fwd = 0, bwd = 0; for (let i = 1; i < n; i++) { const d = q[i][0] - q[i - 1][0]; if (d > 0) fwd += d; else bwd -= d; }
+  const x0 = q[0][0], run = q[n - 1][0] - x0; if (Math.abs(run) < diag * 0.25 || Math.min(fwd, bwd) > Math.max(fwd, bwd) * 0.06) return null;
+  // 가파른 곳에서는 세로 차이가 실제 거리보다 커 보여서, 그은 방향만큼 덜 세요
+  const k = Math.max(3, Math.round(n / 40)), w = q.map((_, i) => { const a = q[Math.max(0, i - k)], b = q[Math.min(n - 1, i + k)], d = dist(a, b) || 1; return Math.max(0.0004, ((b[0] - a[0]) / d) ** 2); });
+  let bumps = 0, dir = 0, peak = q[0][1]; const hy = diag * 0.045;   // 오르내림이 바뀐 횟수
+  for (const [, y] of q) { if (!dir) { if (Math.abs(y - q[0][1]) > hy) { dir = Math.sign(y - q[0][1]); peak = y; } } else if ((y - peak) * dir > 0) peak = y; else if ((peak - y) * dir > hy) { bumps++; dir = -dir; peak = y; } }
+  return { th, c, s, x0, run, bumps, x: q.map((p) => (p[0] - x0) / run), y: q.map((p) => p[1]), w };
+}
+function drawGraph(F, f, pts) {
+  // 가파른 곳도 고르게 이어지도록 길이로 나눠 점을 찍어요
+  const at = (t) => { const x = F.x0 + F.run * t, y = f(t); return [x * F.c - y * F.s, x * F.s + y * F.c]; }, near = (t0, p) => {   // 가파른 끝에서는 x가 조금만 달라도 길이가 크게 달라져요. 그리다 멈춘 자리에 가장 가까운 곳에서 끝내요
+    let b = t0; for (const h of [0.004, 0.0002, 0.00001]) { let d = Infinity; const c = b; for (let i = -30; i <= 30; i++) { const t = c + i * h, e = dist(at(t), p); if (e < d) { d = e; b = t; } } } return b;
+  }, a = near(0, pts[0]), z = near(1, pts[pts.length - 1]);
+  const line = (a, z) => Array.from({ length: 1201 }, (_, i) => at(a + (z - a) * i / 1200)), long = pathLen(pts) * 3, out = line(a, z);
+  return evenly(pathLen(out) < long ? out : line(0, 1));   // 유리함수가 끊기는 곳을 넘어가지 않게
+}
+const evenly = (raw) => resample(raw, Math.min(700, Math.max(24, Math.round(pathLen(raw) / 2.5)))).map((p) => [round2(p[0]), round2(p[1]), 0.5]);
+// 수학 그래프 가운데 가장 잘 맞는 것 best: { fn, err, score, make }. par: 포물선으로 봤을 때 어긋난 정도
+// 좁고 높은 포물선. 옆면이 가팔라서 조금만 떨려도 세로로는 크게 어긋나 보여요. 그래서 선까지의 거리로 맞춰요
+export function fitNarrow(pts, diag) {
+  const n = pts.length, up = pts.reduce((t, p) => t + p[1], 0) / n < (pts[0][1] + pts[n - 1][1]) / 2 ? -1 : 1;   // 봉우리가 위인지 아래인지
+  let top = 0; for (let i = 1; i < n; i++) if (pts[i][1] * up > pts[top][1] * up) top = i;
+  const a = pts[0], z = pts[n - 1], w = Math.abs(z[0] - a[0]), h = Math.min(Math.abs(pts[top][1] - a[1]), Math.abs(pts[top][1] - z[1]));
+  if (top < n * 0.25 || top > n * 0.75 || h < w * 1.1 || h < 30 || w < diag * 0.1) return null;
+  let back = 0; for (let i = 1; i < n; i++) back += Math.max(0, (pts[i][1] - pts[i - 1][1]) * up * (i <= top ? -1 : 1)); if (back > h * 0.12) return null;
+  const mx = (a[0] + z[0]) / 2, u = w / 2, q = pts.map((p) => [(p[0] - mx) / u, p[1]]), end = z[0] > a[0] ? 1 : -1;
+  let k = [(-up * h), 0, pts[top][1]];   // y = k0·x² + k1·x + k2 (x는 폭의 반을 1로)
+  for (let it = 0; it < 12; it++) {
+    const A = [[0, 0, 0], [0, 0, 0], [0, 0, 0]], b = [0, 0, 0];
+    for (const [x, y] of q) { const m = (2 * k[0] * x + k[1]) / u, g = 1 / (1 + m * m), row = [x * x, x, 1]; for (let i = 0; i < 3; i++) { b[i] += g * row[i] * y; for (let j = 0; j < 3; j++) A[i][j] += g * row[i] * row[j]; } }
+    const t = solve(A, b); if (!t) return null; k = k.map((v, i) => (v + t[i]) / 2);
+  }
+  if (k[0] * up >= 0) return null;
+  let err = 0, most = 0; for (const [x, y] of q) { const m = (2 * k[0] * x + k[1]) / u, e = Math.abs(k[0] * x * x + k[1] * x + k[2] - y) / Math.hypot(1, m); err += e / n; most = Math.max(most, e); }
+  const at = -k[1] / (2 * k[0]); if (Math.abs(at) > 0.5 || most > Math.max(5, diag * 0.05)) return null;
+  // 양 끝은 그린 높이까지
+  const side = (y, s) => at + s * Math.sqrt(Math.max(0, (y - (k[2] - k[1] * k[1] / (4 * k[0]))) / k[0])), x0 = side(a[1], -end), x1 = side(z[1], end);
+  return { type: 'parabola', err, make: () => { const m = Math.max(40, Math.round(diag / 4)), out = []; for (let i = 0; i <= m; i++) { const x = x0 + (x1 - x0) * i / m; out.push([round2(mx + x * u), round2(k[0] * x * x + k[1] * x + k[2]), 0.5]); } return out; } };
+}
+export function fitGraph(pts, diag) {
+  let best = null, par = null;
+  const put = (G, F, cost = 1) => {
+    const q = F && fitFn(G, F); if (!q || q.most > Math.max(4, diag * (G.fn === 'parabola' ? 0.08 : 0.06))) return;
+    if (G.fn === 'parabola') { const e = q.err * cost; if (!par || e < par.err) par = { type: 'parabola', err: e, make: () => drawGraph(F, q.f, pts) }; return; }
+    // 봉우리가 없거나 하나뿐인 것은 물결·삼차보다 지수·유리함수·종 모양일 때가 많아요
+    const score = q.err * G.cost * cost * (F.bumps < 2 && G.fn === 'sine' ? 1.6 : !F.bumps && G.fn === 'cubic' ? 1.3 : 1); if (!best || score < best.score) best = { fn: G.fn, err: q.err, most: q.most, score, make: () => drawGraph(F, q.f, pts) };
+  };
+  for (const th of [0, Math.PI / 2]) { const F = graphFrame(pts, diag, th); if (F) for (const G of GRAPHS) if (th === 0 || G.fn !== 'quartic') put(G, F, th ? 1.05 : 1); }
+  // 비스듬한 물결: 물결이 나아가는 방향을 조금씩 고쳐 가며 찾아요
+  let mx = 0, my = 0, xx = 0, xy = 0, yy = 0; for (const p of pts) { mx += p[0] / pts.length; my += p[1] / pts.length; }
+  for (const p of pts) { xx += (p[0] - mx) ** 2; xy += (p[0] - mx) * (p[1] - my); yy += (p[1] - my) ** 2; }
+  let th = Math.atan2(2 * xy, xx - yy) / 2, F = null, from = null;
+  for (let i = 0; i < 4; i++) { F = graphFrame(pts, diag, th); const q = F && fitFn(SINE, F, true, from); if (!q) { F = null; break; } from = q.sh; const t = Math.atan(q.k[3] / F.run); th += t; if (Math.abs(t) < 0.002) break; }
+  if (F) { const off = Math.abs(turn(th, Math.PI / 2)); if (off > rad(5)) put(SINE, graphFrame(pts, diag, th), 1.1); }
+  return { best, par };
+}
+
+// 다듬은 선이 그린 자리를 처음부터 끝까지 따라가는지. 한 군데라도 크게 벗어나면 그 그래프로 보지 않아요
+function hugs(line, pts, diag) {
+  const lim = Math.max(5, diag * 0.045), n = pts.length;
+  for (let k = 0; k <= 40; k++) {
+    const p = pts[Math.round(k * (n - 1) / 40)]; let m = Infinity;
+    for (let i = 1; i < line.length && m > lim; i++) m = Math.min(m, distSeg(p[0], p[1], line[i - 1][0], line[i - 1][1], line[i][0], line[i][1]));
+    if (m > lim) return false;
+  }
+  return true;
+}
+
+// ---------- 자유 곡선 ----------
+// 일부러 꺾은 곳. 둥글게 도는 곳은 짧게 보면 조금만 돌지만, 꺾은 곳은 짧게 봐도 다 돌아 있어요
+function corners(pts) {
+  const n = pts.length, k = Math.max(4, Math.round(n / 22)), g = Math.max(1, Math.round(k / 4)), out = [], ang = (a, b) => Math.atan2(b[1] - a[1], b[0] - a[0]);
+  const bend = (i, a, b) => Math.abs(turn(ang(pts[Math.min(n - 1, i + a)], pts[Math.min(n - 1, i + b)]) - ang(pts[Math.max(0, i - b)], pts[Math.max(0, i - a)])));
+  let top = null;
+  for (let i = k; i < n - k; i++) {
+    const near = bend(i, g, k), far = bend(i, k, Math.min(k * 2, i, n - 1 - i) + 1);
+    if (near > rad(48) && near > far * 0.8 && bend(i, 1, Math.max(2, Math.round(k / 3))) > near * 0.66) { if (top && i - top.i <= k) { if (near > top.near) top = { i, near }; } else { if (top) out.push(top.i); top = { i, near }; } }
+  }
+  if (top) out.push(top.i);
   return out;
+}
+// 조절점 m개짜리 매끈한 곡선(B-스플라인)을 최소제곱으로 맞춤. 양 끝은 그린 자리 그대로
+function spline(pts, m) {
+  const n = pts.length, seg = m - 3, u = [0]; for (let i = 1; i < n; i++) u.push(u[i - 1] + dist(pts[i - 1], pts[i])); const L = u[n - 1] || 1;
+  const knot = (i) => Math.min(seg, Math.max(0, i - 3));
+  const base = (t) => {
+    const j = Math.min(seg - 1, Math.floor(t)) + 3, N = [1, 0, 0, 0];
+    for (let d = 1; d <= 3; d++) { let keep = 0; for (let k = 0; k < d; k++) { const a = knot(j + k + 1), b = knot(j + 1 - d + k), v = a > b ? N[k] / (a - b) : 0; N[k] = keep + (a - t) * v; keep = (t - b) * v; } N[d] = keep; }
+    return [j - 3, N];
+  };
+  let T = u.map((v) => v / L * seg), P = null;
+  const at = (t) => { const [o, N] = base(t); let x = 0, y = 0; for (let k = 0; k < 4; k++) { x += N[k] * P[o + k][0]; y += N[k] * P[o + k][1]; } return [x, y]; };
+  for (let pass = 0; pass < 3; pass++) {
+    const f = m - 2, A = Array.from({ length: f }, () => new Array(f).fill(0)), b = [new Array(f).fill(0), new Array(f).fill(0)], ends = { 0: pts[0], [m - 1]: pts[n - 1] };
+    const add = (idx, co, to, w) => idx.forEach((i, r) => { if (i === 0 || i === m - 1) return; for (let d = 0; d < 2; d++) b[d][i - 1] += w * co[r] * to[d]; idx.forEach((j, q) => { if (j === 0 || j === m - 1) { for (let d = 0; d < 2; d++) b[d][i - 1] -= w * co[r] * co[q] * ends[j][d]; } else A[i - 1][j - 1] += w * co[r] * co[q]; }); });
+    T.forEach((t, i) => { const [o, N] = base(t); add([o, o + 1, o + 2, o + 3], N, pts[i], 1); });
+    for (let i = 1; i < m - 2; i++) add([i - 1, i, i + 1, i + 2], [-1, 3, -3, 1], [0, 0], n / m * 0.02);   // 휘는 정도가 갑자기 바뀌지 않게
+    const X = solve(A, b[0]), Y = solve(A, b[1]); if (!X || !Y) return null;
+    P = [pts[0], ...X.map((x, i) => [x, Y[i]]), pts[n - 1]];
+    if (pass < 2) T = T.map((t, i) => {   // 점마다 곡선에서 가장 가까운 자리로
+      if (!i || i === n - 1) return t;
+      const h = 0.01, a = Math.max(0, t - h), z = Math.min(seg, t + h), p = at(a), q = at(z), dx = (q[0] - p[0]) / (z - a), dy = (q[1] - p[1]) / (z - a), c = at(t), d2 = dx * dx + dy * dy || 1;
+      return Math.min(seg, Math.max(0, t + Math.max(-0.2, Math.min(0.2, ((pts[i][0] - c[0]) * dx + (pts[i][1] - c[1]) * dy) / d2))));
+    });
+  }
+  let err = 0; pts.forEach((p, i) => { err += dist(p, at(T[i])) / n; });
+  return { err, line: () => { const N = Math.max(200, seg * 60); return Array.from({ length: N + 1 }, (_, i) => at(seg * i / N)); } };
+}
+// 떨림은 걸러 내고, 꺾은 곳은 남기고, 조절점을 되도록 적게 써서 매끈하게
+function fairCurve(pts, diag) {
+  const cut = [0, ...corners(pts), pts.length - 1], tol = Math.max(0.8, diag * 0.0085), out = []; let err = 0;
+  if (cut.length > 8) return null;
+  for (let i = 1; i < cut.length; i++) {
+    const part = pts.slice(cut[i - 1], cut[i] + 1), n = part.length; let c = null;
+    if (n < 5 || polyErr(part, [part[0], part[n - 1]]) < tol * 0.8) c = { err: n < 5 ? 0 : polyErr(part, [part[0], part[n - 1]]), line: () => [part[0], part[n - 1]] };
+    else for (let m = 4, most = Math.min(26, n >> 1); m <= most; m += m < 8 ? 1 : m < 14 ? 2 : 3) { const q = spline(part, m); if (q && (!c || q.err < c.err * 0.97)) c = q; if (c && c.err < tol) break; }
+    if (!c) return null;
+    err += c.err * n / pts.length; const line = evenly(c.line()); out.push(...(i > 1 ? line.slice(1) : line));
+  }
+  return err < Math.max(2, diag * 0.022) ? { err, pts: out, cut: cut.length > 2 } : null;
 }
 
 // ---------- 펜으로 문질러 지우기 ----------
